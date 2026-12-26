@@ -73,6 +73,7 @@ export default function ChatArea({
   onToggleMobileDrawer,
   onOpenNetwork,
   onOpenSettings,
+  onOpenGifSettings,
   onSelectUser,
   onInspectPgp,
   onSendMessage,
@@ -584,6 +585,7 @@ export default function ChatArea({
             onSelectGif={onSendGif}
             onToggleFavorite={onToggleFavoriteGif}
             onUploadFile={onUploadGifFile}
+            onOpenGifSettings={onOpenGifSettings}
           />
           <EmojiPicker
             popoverId="cc-emoji-popover"

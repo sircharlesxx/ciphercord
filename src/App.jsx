@@ -147,7 +147,7 @@ export default function App() {
 
   // GIF favorites & optional external API key
   const [favoriteGifs, setFavoriteGifs] = useState(() => loadJson("fav_gifs", []));
-  const [gifApiConfig, setGifApiConfig] = useState(() => loadJson("gif_api", { provider: "tenor", apiKey: "" }));
+  const [gifApiConfig, setGifApiConfig] = useState(() => loadJson("gif_api", { provider: "klipy", apiKey: "" }));
 
   // UI controls & modals
   const [showMembers, setShowMembers] = useState(true);
@@ -156,6 +156,7 @@ export default function App() {
   const [inspectMessage, setInspectMessage] = useState(null);
   const [popoutUser, setPopoutUser] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState("pgp");
   const [networkOpen, setNetworkOpen] = useState(false);
   const [createModal, setCreateModal] = useState(null); // "server" | "channel" | "contact" | null
   const [toast, setToast] = useState("");
@@ -1027,7 +1028,14 @@ export default function App() {
           onToggleMembers={() => setShowMembers((v) => !v)}
           onToggleMobileDrawer={() => setMobileDrawerOpen((v) => !v)}
           onOpenNetwork={() => setNetworkOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setSettingsTab("pgp");
+            setSettingsOpen(true);
+          }}
+          onOpenGifSettings={() => {
+            setSettingsTab("gifs");
+            setSettingsOpen(true);
+          }}
           onSelectUser={(u) => {
             if (!u) return;
             const enriched = u.isSelf ? selfMember : dmContacts.find((c) => c.fingerprint === u.fingerprint) || u;
@@ -1075,6 +1083,7 @@ export default function App() {
 
       <SettingsModal
         open={settingsOpen}
+        initialTab={settingsTab}
         onClose={() => setSettingsOpen(false)}
         profile={profile}
         identity={identity}

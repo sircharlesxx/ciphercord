@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Settings, KeyRound, Download, Upload, RefreshCw, Copy, ShieldCheck, Image } from "lucide-react";
 import ModalDialog from "./ModalDialog.jsx";
 import { AVATAR_COLORS } from "../utils/storage.js";
 import { formatFingerprint } from "../crypto/pgp.js";
+import { SITE_DEFAULT_GIF_CONFIG } from "../data/gifCatalog.js";
 
 function downloadText(filename, text) {
   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
@@ -16,6 +17,7 @@ function downloadText(filename, text) {
 
 export default function SettingsModal({
   open,
+  initialTab = "pgp",
   onClose,
   profile,
   identity,
@@ -26,7 +28,7 @@ export default function SettingsModal({
   onUpdateGifApi,
   onToast,
 }) {
-  const [tab, setTab] = useState("pgp");
+  const [tab, setTab] = useState(initialTab);
   const [username, setUsername] = useState(profile.username);
   const [bio, setBio] = useState(profile.bio || "");
   const [avatarColor, setAvatarColor] = useState(profile.avatarColor);
@@ -37,8 +39,12 @@ export default function SettingsModal({
   const [importPass, setImportPass] = useState("");
   const [importErr, setImportErr] = useState("");
 
-  const [gifProvider, setGifProvider] = useState(gifApiConfig?.provider || "tenor");
+  const [gifProvider, setGifProvider] = useState(gifApiConfig?.provider === "giphy" ? "giphy" : "klipy");
   const [gifKey, setGifKey] = useState(gifApiConfig?.apiKey || "");
+
+  useEffect(() => {
+    if (open && initialTab) setTab(initialTab);
+  }, [open, initialTab]);
 
   async function handleSaveProfile(e) {
     e.preventDefault();
@@ -302,11 +308,25 @@ export default function SettingsModal({
 
       {tab === "gifs" ? (
         <form onSubmit={handleSaveGif} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <div className="cc-alert">
-            CipherCord includes <strong>16 built-in animated GIFs</strong>, <strong>any GIF URL embed</strong>, and{" "}
-            <strong>P2P encrypted local .gif uploads</strong> out of the box with zero API keys. Optionally connect a
-            free Tenor or Giphy API key below to enable live external GIF search inside the GIF picker.
-          </div>
+          {SITE_DEFAULT_GIF_CONFIG.apiKey ? (
+            <div className="cc-alert ok">
+              <strong>Live {SITE_DEFAULT_GIF_CONFIG.provider === "giphy" ? "GIPHY" : "KLIPY"} GIFs are active site-wide!</strong>{" "}
+              You can browse Trending &amp; Search GIFs immediately, or override with your own personal key below.
+            </div>
+          ) : (
+            <div className="cc-alert">
+              Connect a free <strong>KLIPY</strong> key (the official Tenor replacement used by Discord — free at{" "}
+              <a href="https://klipy.com/developers" target="_blank" rel="noopener noreferrer" style={{ color: "#9eb2ff" }}>
+                klipy.com/developers
+              </a>
+              ) or a free <strong>GIPHY</strong> beta key (
+              <a href="https://developers.giphy.com/" target="_blank" rel="noopener noreferrer" style={{ color: "#9eb2ff" }}>
+                developers.giphy.com
+              </a>
+              ) to unlock live Trending &amp; Search GIFs. Built-in GIFs, pasted URLs, and encrypted local .gif uploads
+              always work with zero keys.
+            </div>
+          )}
           <div className="cc-field">
             <label className="cc-label" htmlFor="gif-provider">Provider</label>
             <select
@@ -315,23 +335,36 @@ export default function SettingsModal({
               value={gifProvider}
               onChange={(e) => setGifProvider(e.target.value)}
             >
-              <option value="tenor">Tenor v2 API</option>
-              <option value="giphy">Giphy API</option>
+              <option value="klipy">KLIPY API (Recommended — Free Tenor Replacement)</option>
+              <option value="giphy">GIPHY API (Free Beta Key)</option>
             </select>
           </div>
           <div className="cc-field">
-            <label className="cc-label" htmlFor="gif-apikey">API Key (stored locally only)</label>
+            <label className="cc-label" htmlFor="gif-apikey">API Key (stored locally in your browser only)</label>
             <input
               id="gif-apikey"
               type="password"
               className="cc-input"
-              placeholder="Optional Tenor / Giphy API key"
+              placeholder={gifProvider === "giphy" ? "Paste GIPHY API key..." : "Paste KLIPY API key..."}
               value={gifKey}
               onChange={(e) => setGifKey(e.target.value)}
             />
           </div>
-          <div>
+          <div className="cc-row">
             <button type="submit" className="cc-btn primary">Save GIF Settings</button>
+            {gifKey ? (
+              <button
+                type="button"
+                className="cc-btn ghost"
+                onClick={() => {
+                  setGifKey("");
+                  onUpdateGifApi({ provider: gifProvider, apiKey: "" });
+                  onToast?.("Cleared personal GIF API key");
+                }}
+              >
+                Clear Key
+              </button>
+            ) : null}
           </div>
         </form>
       ) : null}

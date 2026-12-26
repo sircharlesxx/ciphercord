@@ -1,6 +1,11 @@
-import { useState, useEffect } from "react";
-import { Star, Upload, Link2, Search } from "lucide-react";
-import { BUILTIN_GIFS, GIF_CATEGORIES, searchRemoteGifs } from "../data/gifCatalog.js";
+import { useState, useEffect, useCallback } from "react";
+import { Star, Upload, Link2, Search, Sparkles, Loader2 } from "lucide-react";
+import {
+  BUILTIN_GIFS,
+  GIF_CATEGORIES,
+  fetchLiveGifs,
+  resolveActiveGifConfig,
+} from "../data/gifCatalog.js";
 
 export default function GifPicker({
   popoverId,
@@ -9,61 +14,122 @@ export default function GifPicker({
   onSelectGif,
   onToggleFavorite,
   onUploadFile,
+  onOpenGifSettings,
 }) {
-  const [category, setCategory] = useState("all");
+  const [category, setCategory] = useState("trending");
   const [query, setQuery] = useState("");
   const [urlInput, setUrlInput] = useState("");
   const [remoteGifs, setRemoteGifs] = useState([]);
-  const [searchingRemote, setSearchingRemote] = useState(false);
+  const [nextCursor, setNextCursor] = useState("");
+  const [loadingRemote, setLoadingRemote] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [remoteErr, setRemoteErr] = useState("");
+  const [isOpen, setIsOpen] = useState(false);
+
+  const activeCfg = resolveActiveGifConfig(gifApiConfig);
+  const hasLiveApi = !!activeCfg.apiKey;
+  const activeCatObj = GIF_CATEGORIES.find((c) => c.id === category) || GIF_CATEGORIES[0];
+  const effectiveQuery = query.trim() || activeCatObj.query || "";
+  const wantsRemote = hasLiveApi && category !== "favorites" && category !== "builtin";
+
+  // Track popover open/close so we only fetch live GIFs when the user opens the picker
+  useEffect(() => {
+    const el = document.getElementById(popoverId);
+    if (!el) return;
+    const onToggle = (e) => {
+      setIsOpen(e.newState === "open");
+    };
+    el.addEventListener("toggle", onToggle);
+    return () => el.removeEventListener("toggle", onToggle);
+  }, [popoverId]);
 
   useEffect(() => {
-    let cancelled = false;
-    const q = query.trim();
-    if (!q || !gifApiConfig?.apiKey) {
-      setRemoteGifs([]);
-      setRemoteErr("");
+    if (!isOpen || !wantsRemote) {
+      if (!wantsRemote) {
+        setRemoteGifs([]);
+        setNextCursor("");
+        setRemoteErr("");
+      }
       return;
     }
+
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
-      setSearchingRemote(true);
+      setLoadingRemote(true);
       setRemoteErr("");
       try {
-        const res = await searchRemoteGifs({
-          query: q,
-          provider: gifApiConfig.provider || "tenor",
-          apiKey: gifApiConfig.apiKey,
+        const res = await fetchLiveGifs({
+          query: effectiveQuery,
+          provider: activeCfg.provider,
+          apiKey: activeCfg.apiKey,
+          cursor: "",
+          limit: 24,
+          signal: controller.signal,
         });
-        if (!cancelled) setRemoteGifs(res);
+        setRemoteGifs(res.items);
+        setNextCursor(res.nextCursor);
       } catch (e) {
-        if (!cancelled) setRemoteErr(e.message || "Search failed");
+        if (e.name !== "AbortError") {
+          setRemoteErr(e.message || "Could not fetch live GIFs");
+        }
       } finally {
-        if (!cancelled) setSearchingRemote(false);
+        setLoadingRemote(false);
       }
-    }, 350);
+    }, query.trim() ? 320 : 0);
+
     return () => {
-      cancelled = true;
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [query, gifApiConfig]);
+  }, [isOpen, wantsRemote, effectiveQuery, activeCfg.provider, activeCfg.apiKey, query]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore || !hasLiveApi) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetchLiveGifs({
+        query: effectiveQuery,
+        provider: activeCfg.provider,
+        apiKey: activeCfg.apiKey,
+        cursor: nextCursor,
+        limit: 24,
+      });
+      setRemoteGifs((prev) => {
+        const seen = new Set(prev.map((g) => g.url));
+        return [...prev, ...res.items.filter((g) => !seen.has(g.url))];
+      });
+      setNextCursor(res.nextCursor);
+    } catch (e) {
+      setRemoteErr(e.message || "Could not load more GIFs");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [nextCursor, loadingMore, hasLiveApi, effectiveQuery, activeCfg.provider, activeCfg.apiKey]);
 
   const favMap = new Map((favoriteGifs || []).map((g) => [g.url, g]));
 
   const qLower = query.trim().toLowerCase();
-  const baseList =
+  const localBase =
     category === "favorites"
       ? favoriteGifs || []
-      : BUILTIN_GIFS.filter((g) => category === "all" || g.category === category);
+      : category === "trending" || category === "builtin"
+      ? BUILTIN_GIFS
+      : BUILTIN_GIFS.filter((g) => g.category === category);
 
   const filteredLocal = qLower
-    ? baseList.filter(
+    ? (category === "favorites" ? favoriteGifs || [] : BUILTIN_GIFS).filter(
         (g) =>
-          g.title.toLowerCase().includes(qLower) ||
+          (g.title || "").toLowerCase().includes(qLower) ||
           (g.tags || []).some((t) => t.toLowerCase().includes(qLower))
       )
-    : baseList;
+    : localBase;
 
-  const shownGifs = remoteGifs.length > 0 ? [...remoteGifs, ...filteredLocal] : filteredLocal;
+  const shownGifs =
+    category === "favorites" || category === "builtin"
+      ? filteredLocal
+      : wantsRemote && remoteGifs.length > 0
+      ? remoteGifs
+      : filteredLocal;
 
   function closePopover() {
     const el = document.getElementById(popoverId);
@@ -83,6 +149,8 @@ export default function GifPicker({
     closePopover();
   }
 
+  const providerLabel = activeCfg.provider === "giphy" ? "GIPHY" : "KLIPY";
+
   return (
     <div id={popoverId} popover="auto" className="cc-popover cc-gif-popover">
       <div className="cc-picker-head">
@@ -96,7 +164,11 @@ export default function GifPicker({
               type="search"
               className="cc-input"
               style={{ paddingLeft: 30, paddingTop: 6, paddingBottom: 6, fontSize: 13 }}
-              placeholder={gifApiConfig?.apiKey ? `Search built-in + ${gifApiConfig.provider || "Tenor"} GIFs...` : "Search GIFs (pgp, fire, gg, ship, party)..."}
+              placeholder={
+                hasLiveApi
+                  ? `Search ${providerLabel} GIFs...`
+                  : "Search built-in GIFs (or connect KLIPY / GIPHY)..."
+              }
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -124,7 +196,7 @@ export default function GifPicker({
           </label>
         </div>
 
-        <div className="cc-picker-tabs cc-scroll">
+        <div className="cc-picker-tabs">
           {GIF_CATEGORIES.map((cat) => (
             <button
               key={cat.id}
@@ -137,16 +209,44 @@ export default function GifPicker({
             </button>
           ))}
         </div>
+
+        {!hasLiveApi && category !== "favorites" && category !== "builtin" ? (
+          <button
+            type="button"
+            className="cc-row-between"
+            style={{
+              width: "100%",
+              padding: "6px 10px",
+              borderRadius: 6,
+              border: "1px solid rgba(88, 101, 242, 0.35)",
+              background: "rgba(88, 101, 242, 0.14)",
+              color: "#d4dbff",
+              fontSize: 11.5,
+              textAlign: "left",
+            }}
+            onClick={() => {
+              closePopover();
+              onOpenGifSettings?.();
+            }}
+          >
+            <span className="cc-row" style={{ gap: 6 }}>
+              <Sparkles size={13} />
+              <span>Want millions of live GIFs? Connect a free KLIPY or GIPHY key</span>
+            </span>
+            <strong style={{ color: "#fff" }}>Setup →</strong>
+          </button>
+        ) : null}
       </div>
 
-      {searchingRemote ? (
-        <div style={{ padding: "6px 12px", fontSize: 12, color: "var(--text-muted)" }}>
-          Searching remote GIFs...
+      {loadingRemote ? (
+        <div className="cc-row" style={{ padding: "8px 12px", fontSize: 12, color: "var(--text-muted)" }}>
+          <Loader2 size={13} className="cc-spin" />
+          <span>Loading live {providerLabel} GIFs...</span>
         </div>
       ) : null}
       {remoteErr ? (
         <div style={{ padding: "6px 12px", fontSize: 12, color: "var(--yellow)" }}>
-          Remote GIF search: {remoteErr}
+          {providerLabel} error: {remoteErr} — showing built-in GIFs
         </div>
       ) : null}
 
@@ -175,7 +275,7 @@ export default function GifPicker({
                     closePopover();
                   }}
                 >
-                  <img src={gif.url} alt={gif.title} loading="lazy" />
+                  <img src={gif.previewUrl || gif.url} alt={gif.title} loading="lazy" />
                   <span className="cc-gif-tile-label">{gif.title}</span>
                 </button>
                 <button
@@ -194,6 +294,20 @@ export default function GifPicker({
             );
           })
         )}
+
+        {wantsRemote && nextCursor ? (
+          <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "center", padding: "6px 0" }}>
+            <button
+              type="button"
+              className="cc-btn secondary"
+              style={{ fontSize: 12, padding: "6px 14px" }}
+              disabled={loadingMore}
+              onClick={handleLoadMore}
+            >
+              {loadingMore ? "Loading..." : `Load more from ${providerLabel}`}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       <form className="cc-gif-footer" onSubmit={handleSendUrl}>

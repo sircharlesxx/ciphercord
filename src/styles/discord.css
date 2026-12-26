@@ -1955,3 +1955,13 @@ dialog.cc-dialog::backdrop {
     display: none;
   }
 }
+
+@keyframes cc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cc-spin {
+  animation: cc-spin 0.9s linear infinite;
+}
