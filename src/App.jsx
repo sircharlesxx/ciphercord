@@ -19,10 +19,13 @@ import {
 } from "./utils/storage.js";
 import { isGifUrl } from "./utils/sanitize.js";
 import { makeDmTargetHint } from "./utils/mediaPrivacy.js";
+import { Video, ShieldAlert } from "lucide-react";
 import ServerRail from "./components/ServerRail.jsx";
 import ChannelSidebar from "./components/ChannelSidebar.jsx";
 import ChatArea from "./components/ChatArea.jsx";
+import MediaStage from "./components/MediaStage.jsx";
 import MemberList from "./components/MemberList.jsx";
+import ModalDialog from "./components/ModalDialog.jsx";
 import PgpInspectorModal from "./components/PgpInspectorModal.jsx";
 import UserPopoutModal from "./components/UserPopoutModal.jsx";
 import SettingsModal from "./components/SettingsModal.jsx";
@@ -152,6 +155,7 @@ export default function App() {
 
   // UI controls & modals
   const [showMembers, setShowMembers] = useState(true);
+  const [showChatWithStage, setShowChatWithStage] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [inspectMessage, setInspectMessage] = useState(null);
@@ -160,6 +164,7 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState("pgp");
   const [networkOpen, setNetworkOpen] = useState(false);
   const [createModal, setCreateModal] = useState(null); // "server" | "channel" | "contact" | null
+  const [pendingVoiceChannelId, setPendingVoiceChannelId] = useState(null);
   const [toast, setToast] = useState("");
 
   // P2P Network state
@@ -168,9 +173,10 @@ export default function App() {
     myPeerId: "",
     room: "MAIN",
     shard: 0,
-    transportKind: "mesh",
+    transportKind: "relay",
+    ipHidden: true,
     connected: false,
-    status: "Bootstrapping PGP & P2P mesh...",
+    status: "Bootstrapping PGP & Privacy Relay...",
     avgRttMs: -1,
     anchorId: 0,
     isAnchor: true,
@@ -179,10 +185,25 @@ export default function App() {
     peers: [],
     stats: { sent: 0, recv: 0, dropped: 0, relayed: 0 },
     metrics: {},
-    voice: { inVoiceChannel: false, voiceChannelId: null, micOn: false, deafened: false, remoteStreams: 0 },
+    voice: {
+      inVoiceChannel: false,
+      voiceChannelId: null,
+      micOn: false,
+      deafened: false,
+      camOn: false,
+      screenOn: false,
+      screenPreset: "crisp",
+      camPreset: "hd",
+      localVideoStream: null,
+      remoteVideos: [],
+      remoteStreams: 0,
+      stats: { codec: "", width: 0, height: 0, fps: 0, kbps: 0 },
+      err: "",
+    },
   });
 
   const netRef = useRef(null);
+  const returnToRelayOnLeaveRef = useRef(false);
   const identityRef = useRef(identity);
   const profileRef = useRef(profile);
   const passphraseRef = useRef(passphrase);
@@ -287,6 +308,7 @@ export default function App() {
         privateKeyArmored: id.privateKeyArmored,
         passphrase: passphraseRef.current,
       });
+      const voiceSnap = net.voice.getState();
       const pkt = {
         kind: "cc_identity",
         username: prof.username,
@@ -294,7 +316,8 @@ export default function App() {
         avatarColor: prof.avatarColor,
         publicKeyArmored: id.publicKeyArmored,
         fingerprint: id.fingerprint,
-        voiceChannelId: net.voice.getState().voiceChannelId,
+        voiceChannelId: voiceSnap.voiceChannelId,
+        sharingScreen: !!voiceSnap.screenOn,
         roomCode: srv?.roomCode || "MAIN",
         channels: (srv?.channels || []).filter((c) => c.type === "text").map((c) => ({ id: c.id, name: c.name, topic: c.topic })),
         ts,
@@ -354,6 +377,7 @@ export default function App() {
               netId: fromNetId,
               bridged: !!bridged,
               voiceChannelId: obj.voiceChannelId || null,
+              sharingScreen: !!obj.sharingScreen,
             },
           }));
 
@@ -559,6 +583,14 @@ export default function App() {
     }
   }, [identity, announceIdentity]);
 
+  // Keep peers informed when local screen share starts/stops (including native browser "Stop sharing" bar)
+  const isScreenSharing = !!netState.voice?.screenOn;
+  useEffect(() => {
+    if (identity && netRef.current && netState.voice?.inVoiceChannel) {
+      void announceIdentity();
+    }
+  }, [isScreenSharing, identity, netState.voice?.inVoiceChannel, announceIdentity]);
+
   // Periodically prune expired typing indicators
   useEffect(() => {
     const id = setInterval(() => {
@@ -597,6 +629,7 @@ export default function App() {
         rttMs: netPeer ? netPeer.rttMs : -1,
         bridged: netState.transportKind === "mesh" && !!(live?.bridged || (netPeer && !netPeer.directOpen)),
         voiceChannelId: live?.voiceChannelId || null,
+        sharingScreen: !!live?.sharingScreen,
       };
       if (enriched.online) online.push(enriched);
       else offline.push(enriched);
@@ -951,6 +984,60 @@ export default function App() {
   const activeMessages = messagesByKey[activeConvKey] || [];
   const activeTypingUsers = Object.keys(typingByKey[activeConvKey] || {});
   const voicePeers = onlinePeers.filter((p) => p.voiceChannelId && p.voiceChannelId === netState.voice?.voiceChannelId);
+  const activeVoiceChannel = (activeServer?.channels || []).find(
+    (c) => c.type === "voice" && c.id === netState.voice?.voiceChannelId
+  );
+
+  async function handleJoinVoice(vcId) {
+    if (netState.transportKind === "relay") {
+      setPendingVoiceChannelId(vcId);
+      return;
+    }
+    await netRef.current?.voice.joinVoiceChannel(vcId);
+    void announceIdentity();
+    showToast("Joined P2P Voice & Video Stage");
+  }
+
+  async function handleConfirmVoiceOptIn() {
+    const vcId = pendingVoiceChannelId;
+    setPendingVoiceChannelId(null);
+    if (!vcId || !netRef.current) return;
+    returnToRelayOnLeaveRef.current = true;
+    setOnlineByFp({});
+    netIdToFpRef.current.clear();
+    netRef.current.joinMesh(activeServer?.roomCode || "MAIN");
+    await netRef.current.voice.joinVoiceChannel(vcId);
+    void announceIdentity();
+    showToast("Switched to Direct WebRTC & joined Voice/Video Stage");
+  }
+
+  async function handleLeaveVoice() {
+    await netRef.current?.voice.leaveVoiceChannel();
+    if (returnToRelayOnLeaveRef.current && netRef.current) {
+      returnToRelayOnLeaveRef.current = false;
+      setOnlineByFp({});
+      netIdToFpRef.current.clear();
+      netRef.current.joinRelay(activeServer?.roomCode || "MAIN");
+      showToast("Disconnected media & returned to IP-Hidden Privacy Relay");
+      return;
+    }
+    void announceIdentity();
+    showToast("Disconnected from Voice & Video Stage");
+  }
+
+  async function handleToggleCamera() {
+    if (!netRef.current) return;
+    await netRef.current.voice.toggleCamera();
+    void announceIdentity();
+  }
+
+  async function handleToggleScreen() {
+    if (!netRef.current) return;
+    await netRef.current.voice.toggleScreenShare();
+    void announceIdentity();
+  }
+
+  const inMediaStage = !!netState.voice?.inVoiceChannel;
 
   return (
     <div className={`cc-shell${mobileDrawerOpen ? " drawer-open" : ""}`}>
@@ -1008,22 +1095,12 @@ export default function App() {
         onOpenAddContact={() => setCreateModal("contact")}
         onOpenNetwork={() => setNetworkOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
-        onJoinVoice={async (vcId) => {
-          if (netState.transportKind === "relay") {
-            showToast("Voice requires Direct WebRTC (which exposes IPs to peers). Switch mode in Network Settings to opt in.");
-            setNetworkOpen(true);
-            return;
-          }
-          await netRef.current?.voice.joinVoiceChannel(vcId);
-          void announceIdentity();
-          showToast("Joined P2P Voice Channel");
-        }}
-        onLeaveVoice={async () => {
-          await netRef.current?.voice.leaveVoiceChannel();
-          void announceIdentity();
-        }}
+        onJoinVoice={handleJoinVoice}
+        onLeaveVoice={handleLeaveVoice}
         onToggleMic={() => netRef.current?.voice.toggleMic()}
         onToggleDeafen={() => netRef.current?.voice.toggleDeafen()}
+        onToggleCamera={handleToggleCamera}
+        onToggleScreen={handleToggleScreen}
         onCopyRoomCode={() => {
           const code = activeServer?.roomCode || "MAIN";
           navigator.clipboard?.writeText(code);
@@ -1031,48 +1108,109 @@ export default function App() {
         }}
       />
 
-      {/* 3 & 4. Main Chat Area + Toggleable Right Member List */}
+      {/* 3 & 4. Main Stage / Chat Area + Toggleable Right Member List */}
       <div className="cc-body-row" style={{ flex: 1, minWidth: 0 }}>
-        <ChatArea
-          mode={mode}
-          activeServer={activeServer}
-          activeChannel={activeChannel}
-          activeDmPeer={activeDmPeer}
-          messages={activeMessages}
-          selfMember={selfMember}
-          onlinePeerCount={onlinePeers.length}
-          ipHidden={!!netState.ipHidden}
-          transportKind={netState.transportKind}
-          typingUsers={activeTypingUsers}
-          showMembers={showMembers}
-          favoriteGifs={favoriteGifs}
-          gifApiConfig={gifApiConfig}
-          searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
-          onToggleMembers={() => setShowMembers((v) => !v)}
-          onToggleMobileDrawer={() => setMobileDrawerOpen((v) => !v)}
-          onOpenNetwork={() => setNetworkOpen(true)}
-          onOpenSettings={() => {
-            setSettingsTab("pgp");
-            setSettingsOpen(true);
-          }}
-          onOpenGifSettings={() => {
-            setSettingsTab("gifs");
-            setSettingsOpen(true);
-          }}
-          onSelectUser={(u) => {
-            if (!u) return;
-            const enriched = u.isSelf ? selfMember : dmContacts.find((c) => c.fingerprint === u.fingerprint) || u;
-            setPopoutUser(enriched);
-          }}
-          onInspectPgp={(m) => setInspectMessage(m)}
-          onSendMessage={(text, replyTo) => sendEncryptedContent({ text, replyTo })}
-          onSendGif={(gif) => sendEncryptedContent({ gif })}
-          onUploadGifFile={handleUploadGifFile}
-          onToggleReaction={handleToggleReaction}
-          onToggleFavoriteGif={handleToggleFavoriteGif}
-          onTyping={handleTyping}
-        />
+        {inMediaStage ? (
+          <div className={`cc-split-layout${showChatWithStage ? " with-chat" : ""}`}>
+            <MediaStage
+              channelName={activeVoiceChannel?.name || "Voice & Video"}
+              selfMember={selfMember}
+              voiceState={netState.voice}
+              onlinePeers={onlinePeers}
+              showChatSplit={showChatWithStage}
+              onToggleChatSplit={() => setShowChatWithStage((v) => !v)}
+              onToggleMic={() => netRef.current?.voice.toggleMic()}
+              onToggleCamera={handleToggleCamera}
+              onToggleScreen={handleToggleScreen}
+              onChangeScreenPreset={(presetId) => netRef.current?.voice.setScreenPreset(presetId)}
+              onToggleDeafen={() => netRef.current?.voice.toggleDeafen()}
+              onDisconnect={handleLeaveVoice}
+            />
+            {showChatWithStage ? (
+              <ChatArea
+                mode={mode}
+                activeServer={activeServer}
+                activeChannel={activeChannel}
+                activeDmPeer={activeDmPeer}
+                messages={activeMessages}
+                selfMember={selfMember}
+                onlinePeerCount={onlinePeers.length}
+                ipHidden={!!netState.ipHidden}
+                transportKind={netState.transportKind}
+                typingUsers={activeTypingUsers}
+                showMembers={showMembers}
+                favoriteGifs={favoriteGifs}
+                gifApiConfig={gifApiConfig}
+                searchQuery={searchQuery}
+                onSearchChange={setSearchQuery}
+                onToggleMembers={() => setShowMembers((v) => !v)}
+                onToggleMobileDrawer={() => setMobileDrawerOpen((v) => !v)}
+                onOpenNetwork={() => setNetworkOpen(true)}
+                onOpenSettings={() => {
+                  setSettingsTab("pgp");
+                  setSettingsOpen(true);
+                }}
+                onOpenGifSettings={() => {
+                  setSettingsTab("gifs");
+                  setSettingsOpen(true);
+                }}
+                onSelectUser={(u) => {
+                  if (!u) return;
+                  const enriched = u.isSelf ? selfMember : dmContacts.find((c) => c.fingerprint === u.fingerprint) || u;
+                  setPopoutUser(enriched);
+                }}
+                onInspectPgp={(m) => setInspectMessage(m)}
+                onSendMessage={(text, replyTo) => sendEncryptedContent({ text, replyTo })}
+                onSendGif={(gif) => sendEncryptedContent({ gif })}
+                onUploadGifFile={handleUploadGifFile}
+                onToggleReaction={handleToggleReaction}
+                onToggleFavoriteGif={handleToggleFavoriteGif}
+                onTyping={handleTyping}
+              />
+            ) : null}
+          </div>
+        ) : (
+          <ChatArea
+            mode={mode}
+            activeServer={activeServer}
+            activeChannel={activeChannel}
+            activeDmPeer={activeDmPeer}
+            messages={activeMessages}
+            selfMember={selfMember}
+            onlinePeerCount={onlinePeers.length}
+            ipHidden={!!netState.ipHidden}
+            transportKind={netState.transportKind}
+            typingUsers={activeTypingUsers}
+            showMembers={showMembers}
+            favoriteGifs={favoriteGifs}
+            gifApiConfig={gifApiConfig}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            onToggleMembers={() => setShowMembers((v) => !v)}
+            onToggleMobileDrawer={() => setMobileDrawerOpen((v) => !v)}
+            onOpenNetwork={() => setNetworkOpen(true)}
+            onOpenSettings={() => {
+              setSettingsTab("pgp");
+              setSettingsOpen(true);
+            }}
+            onOpenGifSettings={() => {
+              setSettingsTab("gifs");
+              setSettingsOpen(true);
+            }}
+            onSelectUser={(u) => {
+              if (!u) return;
+              const enriched = u.isSelf ? selfMember : dmContacts.find((c) => c.fingerprint === u.fingerprint) || u;
+              setPopoutUser(enriched);
+            }}
+            onInspectPgp={(m) => setInspectMessage(m)}
+            onSendMessage={(text, replyTo) => sendEncryptedContent({ text, replyTo })}
+            onSendGif={(gif) => sendEncryptedContent({ gif })}
+            onUploadGifFile={handleUploadGifFile}
+            onToggleReaction={handleToggleReaction}
+            onToggleFavoriteGif={handleToggleFavoriteGif}
+            onTyping={handleTyping}
+          />
+        )}
 
         <MemberList
           visible={showMembers && mode === "server"}
@@ -1088,6 +1226,43 @@ export default function App() {
       </div>
 
       {/* Native <dialog> Modals */}
+      <ModalDialog
+        open={!!pendingVoiceChannelId}
+        onClose={() => setPendingVoiceChannelId(null)}
+        title="Join P2P Voice, Video & Screen Share?"
+        icon={<Video size={18} style={{ color: "var(--green-text)" }} />}
+        footer={
+          <>
+            <button type="button" className="cc-btn secondary" onClick={() => setPendingVoiceChannelId(null)}>
+              Cancel (Stay IP Hidden)
+            </button>
+            <button type="button" className="cc-btn success" onClick={handleConfirmVoiceOptIn}>
+              Switch to Direct WebRTC &amp; Join
+            </button>
+          </>
+        }
+      >
+        <div className="cc-alert warn">
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+            <ShieldAlert size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <strong>IP Privacy Notice:</strong> You are currently in <strong>Privacy Relay (IP Hidden)</strong> mode.
+              Real-time voice, webcam video, and screen sharing require <strong>Direct WebRTC (DTLS-SRTP)</strong>,
+              which exchanges peer IP addresses directly between participants in this room.
+            </div>
+          </div>
+        </div>
+        <p style={{ fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.55, margin: 0 }}>
+          If you want your home IP hidden during voice or video calls, enable a <strong>VPN</strong> before joining.
+          When you disconnect from the call, CipherCord will automatically return you to{" "}
+          <strong>Privacy Relay (IP Hidden)</strong> mode.
+        </p>
+        <div className="cc-alert info" style={{ marginTop: 2 }}>
+          <strong>Media Encoding:</strong> Adaptive P2P codecs (AV1/VP9 on desktop, hardware H.264 on mobile),
+          Opus voice with noise-gate DSP, and sharp 1080p@15fps or smooth 720p@30fps screen sharing — zero media servers.
+        </div>
+      </ModalDialog>
+
       <PgpInspectorModal
         message={inspectMessage}
         onClose={() => setInspectMessage(null)}
@@ -1141,16 +1316,21 @@ export default function App() {
         onClose={() => setNetworkOpen(false)}
         netState={netState}
         onJoinRelay={(room) => {
+          returnToRelayOnLeaveRef.current = false;
+          void netRef.current?.voice.leaveVoiceChannel();
           setOnlineByFp({});
           netIdToFpRef.current.clear();
           netRef.current?.joinRelay(room || activeServer?.roomCode || "MAIN");
         }}
         onJoinMesh={(room) => {
+          returnToRelayOnLeaveRef.current = false;
           setOnlineByFp({});
           netIdToFpRef.current.clear();
           netRef.current?.joinMesh(room || activeServer?.roomCode || "MAIN");
         }}
         onJoinTabs={(room) => {
+          returnToRelayOnLeaveRef.current = false;
+          void netRef.current?.voice.leaveVoiceChannel();
           setOnlineByFp({});
           netIdToFpRef.current.clear();
           netRef.current?.joinTabs(room || activeServer?.roomCode || "MAIN");

@@ -510,7 +510,10 @@ export function createP2PNet(callbacks = {}) {
     const id = v.getUint32(4, true);
     if (id === 0 || id === myId) return drop();
 
-    if (!bridged && conn && !conn.boundId && (conn.bindsId || reliable)) conn.boundId = id;
+    if (!bridged && conn && !conn.boundId && (conn.bindsId || reliable)) {
+      conn.boundId = id;
+      if (conn.pc) voice.bindPcPeerId(conn.pc, id);
+    }
     if (!bridged && conn && conn.bindsId && conn.boundId !== id) return drop();
 
     if (type === T_PING) {

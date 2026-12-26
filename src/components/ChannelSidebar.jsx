@@ -42,6 +42,8 @@ export default function ChannelSidebar({
   onLeaveVoice,
   onToggleMic,
   onToggleDeafen,
+  onToggleCamera,
+  onToggleScreen,
   onCopyRoomCode,
 }) {
   const [textCollapsed, setTextCollapsed] = useState(false);
@@ -247,29 +249,49 @@ export default function ChannelSidebar({
         )}
       </div>
 
-      {/* Voice Connected Status Bar */}
+      {/* Voice / Video Connected Status Bar */}
       {voiceState.inVoiceChannel ? (
-        <div className="cc-voice-bar">
-          <div className="cc-voice-info">
-            <span className="cc-voice-title">
-              <Signal size={13} />
-              Voice Connected
-            </span>
-            <span className="cc-voice-sub">
-              {voiceState.err
-                ? voiceState.err
-                : `P2P WebRTC ${voiceState.dspActive ? "• DSP Gate" : ""} • ${netState.avgRttMs >= 0 ? `${netState.avgRttMs}ms` : "Mesh"}`}
-            </span>
+        <div className="cc-voice-bar" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+          <div className="cc-row-between">
+            <div className="cc-voice-info">
+              <span className="cc-voice-title">
+                <Signal size={13} />
+                Voice &amp; Video Connected
+              </span>
+              <span className="cc-voice-sub">
+                {voiceState.err
+                  ? voiceState.err
+                  : `Direct WebRTC ${voiceState.dspActive ? "• DSP Gate" : ""} • ${netState.avgRttMs >= 0 ? `${netState.avgRttMs}ms` : "Mesh"}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="cc-ctrl-btn danger"
+              title="Disconnect Voice & Video"
+              aria-label="Disconnect voice"
+              onClick={onLeaveVoice}
+            >
+              <PhoneOff size={16} />
+            </button>
           </div>
-          <button
-            type="button"
-            className="cc-ctrl-btn danger"
-            title="Disconnect Voice"
-            aria-label="Disconnect voice"
-            onClick={onLeaveVoice}
-          >
-            <PhoneOff size={16} />
-          </button>
+          <div className="cc-row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className={`cc-btn ${voiceState.camOn ? "primary" : "secondary"}`}
+              style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}
+              onClick={onToggleCamera}
+            >
+              {voiceState.camOn ? "Cam On" : "Video"}
+            </button>
+            <button
+              type="button"
+              className={`cc-btn ${voiceState.screenOn ? "success" : "secondary"}`}
+              style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}
+              onClick={onToggleScreen}
+            >
+              {voiceState.screenOn ? "Sharing" : "Screen"}
+            </button>
+          </div>
         </div>
       ) : null}
 
