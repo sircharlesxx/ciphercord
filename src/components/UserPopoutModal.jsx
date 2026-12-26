@@ -67,7 +67,7 @@ export default function UserPopoutModal({ user, onClose, onStartDm, onToggleTrus
                     : user.rttMs >= 0
                     ? `Online Direct WebRTC (${user.rttMs}ms)`
                     : "Online over P2P"
-                  : "Offline Saved Contact"}
+                  : "Offline"}
               </div>
             </div>
             <span className={`cc-e2ee-pill${user.trusted || user.isSelf ? "" : " solo"}`} style={{ cursor: "default" }}>

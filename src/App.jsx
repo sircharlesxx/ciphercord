@@ -203,18 +203,6 @@ export default function App() {
     },
   });
 
-  const [mailboxState, setMailboxState] = useState({
-    enabled: true,
-    relaysUp: 0,
-    relaysTotal: 4,
-    synced: false,
-    fetchedCount: 0,
-    publishedCount: 0,
-    relays: [],
-    dmMailboxShort: "",
-    roomMailboxShort: "",
-  });
-
   const netRef = useRef(null);
   const mailboxRef = useRef(null);
   const publishedIdRoomsRef = useRef(new Set());
@@ -637,15 +625,13 @@ export default function App() {
     };
   }, [announceIdentity, handleIncomingP2P]);
 
-  // Boot zero-server Nostr async encrypted mailbox (for offline DM & channel pickup)
+  // Silently sync offline DMs & channel history in the background
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if ((params.get("mp") || "").toLowerCase() === "tabs") {
-      setMailboxState((prev) => ({ ...prev, enabled: false }));
       return;
     }
     const mb = createNostrMailbox({
-      onStateChange: (snap) => setMailboxState(snap),
       onEnvelope: (pkt) => {
         void handleIncomingP2P(pkt, 0, false, true);
       },
@@ -839,29 +825,24 @@ export default function App() {
             netRef.current?.sendJsonToPeer(activeDmPeer.netId, dmPkt);
           }
 
-          // Publish encrypted DM asynchronously to recipient's Nostr mailbox + our own mailbox (for reload sync)
+          // Quietly mirror encrypted DM to recipient + self offline sync in the background
           if (mailboxRef.current) {
-            const pubRes = await mailboxRef.current.publishToMailbox({
-              scope: "dm",
-              id: activeDmPeer.fingerprint,
-              packet: dmPkt,
-            });
+            void mailboxRef.current
+              .publishToMailbox({
+                scope: "dm",
+                id: activeDmPeer.fingerprint,
+                packet: dmPkt,
+              })
+              .then((pubRes) => {
+                if (!activeDmPeer.netId && pubRes && pubRes.reason === "too_large") {
+                  showToast("File is too large (>60 KB) to send while this user is offline.");
+                }
+              });
             void mailboxRef.current.publishToMailbox({
               scope: "dm",
               id: identity.fingerprint,
               packet: dmPkt,
             });
-            if (!activeDmPeer.netId) {
-              if (pubRes.ok) {
-                showToast(`Encrypted & delivered to ${activeDmPeer.username}'s offline mailbox (14-day retention)`);
-              } else if (pubRes.reason === "too_large") {
-                showToast(`${activeDmPeer.username} is offline — file exceeds 60 KB offline mailbox limit.`);
-              } else {
-                showToast(`${activeDmPeer.username} is offline — encrypted locally; mailbox reconnecting.`);
-              }
-            }
-          } else if (!activeDmPeer.netId) {
-            showToast(`${activeDmPeer.username} is offline — encrypted locally.`);
           }
         } else {
           const chanPkt = {
@@ -1457,12 +1438,6 @@ export default function App() {
         open={networkOpen}
         onClose={() => setNetworkOpen(false)}
         netState={netState}
-        mailboxState={mailboxState}
-        onSyncMailbox={() => {
-          mailboxRef.current?.syncNow();
-          void announceIdentity(null, true);
-          showToast("Syncing encrypted offline mailboxes from Nostr relays...");
-        }}
         onJoinRelay={(room) => {
           returnToRelayOnLeaveRef.current = false;
           void netRef.current?.voice.leaveVoiceChannel();

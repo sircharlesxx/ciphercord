@@ -81,7 +81,7 @@ export default function MemberList({
       {/* Offline Saved PGP Contacts */}
       {offlineContacts.length > 0 ? (
         <>
-          <div className="cc-member-group-title">Offline Contacts — {offlineContacts.length}</div>
+          <div className="cc-member-group-title">Offline — {offlineContacts.length}</div>
           {offlineContacts.map((c) => (
             <button
               key={c.fingerprint}
