@@ -1,0 +1,1140 @@
+import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { createP2PNet } from "./net/p2pMesh.js";
+import {
+  generatePgpIdentity,
+  importPgpKeypair,
+  parsePublicKey,
+  signIdentityProof,
+  verifyIdentityProof,
+  encryptAndSignPayload,
+  decryptAndVerifyPayload,
+  shortKeyId,
+} from "./crypto/pgp.js";
+import {
+  DEFAULT_SERVERS,
+  loadJson,
+  saveJson,
+  randomDefaultUsername,
+  randomAvatarColor,
+} from "./utils/storage.js";
+import { isGifUrl } from "./utils/sanitize.js";
+import ServerRail from "./components/ServerRail.jsx";
+import ChannelSidebar from "./components/ChannelSidebar.jsx";
+import ChatArea from "./components/ChatArea.jsx";
+import MemberList from "./components/MemberList.jsx";
+import PgpInspectorModal from "./components/PgpInspectorModal.jsx";
+import UserPopoutModal from "./components/UserPopoutModal.jsx";
+import SettingsModal from "./components/SettingsModal.jsx";
+import NetworkModal from "./components/NetworkModal.jsx";
+import CreateRoomModal from "./components/CreateRoomModal.jsx";
+
+function makeMsgId() {
+  const arr = new Uint32Array(2);
+  crypto.getRandomValues(arr);
+  return `m_${Date.now().toString(36)}_${arr[0].toString(16)}${arr[1].toString(16)}`;
+}
+
+/**
+ * Determine whether this tab should use persistent localStorage identity
+ * or a distinct per-tab sessionStorage identity (so opening 2 tabs in one
+ * browser automatically gives them separate PGP keypairs for instant E2EE chat).
+ */
+function resolveTabIdentityStore() {
+  const params = new URLSearchParams(window.location.search);
+  const profileSlot = (params.get("profile") || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20);
+  if (profileSlot) {
+    return {
+      isEphemeralTab: false,
+      keySuffix: `_${profileSlot}`,
+      storage: localStorage,
+      forcedName: profileSlot,
+    };
+  }
+
+  // Check if another tab already holds the primary localStorage lease
+  const tabId = sessionStorage.getItem("cc_tab_id") || `tab_${Math.random().toString(36).slice(2, 10)}`;
+  sessionStorage.setItem("cc_tab_id", tabId);
+
+  const leaseRaw = localStorage.getItem("ciphercord_v1_primary_lease");
+  let lease = null;
+  try {
+    lease = leaseRaw ? JSON.parse(leaseRaw) : null;
+  } catch (_) {}
+
+  const now = Date.now();
+  const isSecondary =
+    sessionStorage.getItem("cc_secondary_tab") === "1" ||
+    (lease && lease.tabId !== tabId && now - lease.ts < 8000);
+
+  if (isSecondary) {
+    sessionStorage.setItem("cc_secondary_tab", "1");
+    return {
+      isEphemeralTab: true,
+      keySuffix: "",
+      storage: sessionStorage,
+      forcedName: "",
+    };
+  }
+
+  localStorage.setItem("ciphercord_v1_primary_lease", JSON.stringify({ tabId, ts: now }));
+  return {
+    isEphemeralTab: false,
+    keySuffix: "",
+    storage: localStorage,
+    forcedName: "",
+    tabId,
+  };
+}
+
+export default function App() {
+  const tabStoreRef = useRef(null);
+  if (!tabStoreRef.current) tabStoreRef.current = resolveTabIdentityStore();
+  const tabStore = tabStoreRef.current;
+
+  const readScoped = useCallback(
+    (k, fallback) => {
+      try {
+        const raw = tabStore.storage.getItem("ciphercord_v1_" + k + tabStore.keySuffix);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch (_) {
+        return fallback;
+      }
+    },
+    [tabStore]
+  );
+
+  const writeScoped = useCallback(
+    (k, val) => {
+      try {
+        tabStore.storage.setItem("ciphercord_v1_" + k + tabStore.keySuffix, JSON.stringify(val));
+      } catch (_) {}
+    },
+    [tabStore]
+  );
+
+  // User profile & PGP identity
+  const [profile, setProfile] = useState(() =>
+    readScoped("profile", {
+      username: tabStore.forcedName || randomDefaultUsername(),
+      bio: "End-to-end encrypted on CipherCord P2P",
+      avatarColor: randomAvatarColor(),
+    })
+  );
+  const [identity, setIdentity] = useState(() => readScoped("identity", null));
+  const [passphrase, setPassphrase] = useState("");
+
+  // Servers, channels, active navigation
+  const [servers, setServers] = useState(() => loadJson("servers", DEFAULT_SERVERS));
+  const [mode, setMode] = useState("server"); // "server" | "dm"
+  const [activeServerId, setActiveServerId] = useState(() => loadJson("servers", DEFAULT_SERVERS)[0]?.id || "srv-main");
+  const [activeChannelId, setActiveChannelId] = useState("general");
+  const [activeDmFp, setActiveDmFp] = useState(null);
+
+  // Messages keyed by `${roomCode}:${channelId}` or `dm:${peerFingerprint}`
+  const [messagesByKey, setMessagesByKey] = useState(() => ({}));
+  const [unreadChannels, setUnreadChannels] = useState({});
+  const [unreadDms, setUnreadDms] = useState({});
+
+  // Known peers / contacts keyed by PGP fingerprint
+  const [contacts, setContacts] = useState(() => readScoped("contacts", {}));
+  // Live online mapping: fingerprint -> { netId, rttMs, bridged, voiceChannelId }
+  const [onlineByFp, setOnlineByFp] = useState({});
+  // Reverse lookup: netId -> fingerprint
+  const netIdToFpRef = useRef(new Map());
+
+  // Typing users keyed by conversationKey -> Map<username, expiryMs>
+  const [typingByKey, setTypingByKey] = useState({});
+
+  // GIF favorites & optional external API key
+  const [favoriteGifs, setFavoriteGifs] = useState(() => loadJson("fav_gifs", []));
+  const [gifApiConfig, setGifApiConfig] = useState(() => loadJson("gif_api", { provider: "tenor", apiKey: "" }));
+
+  // UI controls & modals
+  const [showMembers, setShowMembers] = useState(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [inspectMessage, setInspectMessage] = useState(null);
+  const [popoutUser, setPopoutUser] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [networkOpen, setNetworkOpen] = useState(false);
+  const [createModal, setCreateModal] = useState(null); // "server" | "channel" | "contact" | null
+  const [toast, setToast] = useState("");
+
+  // P2P Network state
+  const [netState, setNetState] = useState({
+    myId: 0,
+    myPeerId: "",
+    room: "MAIN",
+    shard: 0,
+    transportKind: "mesh",
+    connected: false,
+    status: "Bootstrapping PGP & P2P mesh...",
+    avgRttMs: -1,
+    anchorId: 0,
+    isAnchor: true,
+    trackersUp: 0,
+    signalTarget: 4,
+    peers: [],
+    stats: { sent: 0, recv: 0, dropped: 0, relayed: 0 },
+    metrics: {},
+    voice: { inVoiceChannel: false, voiceChannelId: null, micOn: false, deafened: false, remoteStreams: 0 },
+  });
+
+  const netRef = useRef(null);
+  const identityRef = useRef(identity);
+  const profileRef = useRef(profile);
+  const passphraseRef = useRef(passphrase);
+  const contactsRef = useRef(contacts);
+  const serversRef = useRef(servers);
+  const activeRef = useRef({ mode, activeServerId, activeChannelId, activeDmFp });
+  const seenMsgIdsRef = useRef(new Set());
+  const toastTimerRef = useRef(null);
+
+  identityRef.current = identity;
+  profileRef.current = profile;
+  passphraseRef.current = passphrase;
+  contactsRef.current = contacts;
+  serversRef.current = servers;
+  activeRef.current = { mode, activeServerId, activeChannelId, activeDmFp };
+
+  const showToast = useCallback((text) => {
+    setToast(text);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(""), 3200);
+  }, []);
+
+  // Keep primary tab lease fresh so secondary tabs get distinct PGP identities
+  useEffect(() => {
+    if (tabStore.isEphemeralTab || !tabStore.tabId) return;
+    const id = setInterval(() => {
+      try {
+        localStorage.setItem("ciphercord_v1_primary_lease", JSON.stringify({ tabId: tabStore.tabId, ts: Date.now() }));
+      } catch (_) {}
+    }, 3000);
+    return () => clearInterval(id);
+  }, [tabStore]);
+
+  // Persist local state
+  useEffect(() => writeScoped("profile", profile), [profile, writeScoped]);
+  useEffect(() => {
+    if (identity) writeScoped("identity", identity);
+  }, [identity, writeScoped]);
+  useEffect(() => writeScoped("contacts", contacts), [contacts, writeScoped]);
+  useEffect(() => saveJson("servers", servers), [servers]);
+  useEffect(() => saveJson("fav_gifs", favoriteGifs), [favoriteGifs]);
+  useEffect(() => saveJson("gif_api", gifApiConfig), [gifApiConfig]);
+
+  // Generate OpenPGP ECC Curve25519 keypair automatically on first launch
+  useEffect(() => {
+    if (identity) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const fresh = await generatePgpIdentity({ username: profile.username, algorithm: "ecc" });
+        if (cancelled) return;
+        setIdentity(fresh);
+        if (tabStore.isEphemeralTab) {
+          showToast(`New tab identity generated: ${profile.username} (${fresh.keyId})`);
+        } else {
+          showToast(`Generated OpenPGP keypair ${fresh.keyId}`);
+        }
+      } catch (e) {
+        console.error("PGP keygen failed:", e);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [identity, profile.username, tabStore.isEphemeralTab, showToast]);
+
+  const activeServer = useMemo(
+    () => servers.find((s) => s.id === activeServerId) || servers[0],
+    [servers, activeServerId]
+  );
+
+  const activeChannel = useMemo(() => {
+    const chs = activeServer?.channels || [];
+    return chs.find((c) => c.id === activeChannelId && c.type === "text") || chs.find((c) => c.type === "text") || chs[0];
+  }, [activeServer, activeChannelId]);
+
+  const activeConvKey = useMemo(() => {
+    if (mode === "dm") return activeDmFp ? `dm:${activeDmFp}` : "dm:none";
+    return `${activeServer?.roomCode || "MAIN"}:${activeChannel?.id || "general"}`;
+  }, [mode, activeDmFp, activeServer, activeChannel]);
+
+  const appendMessage = useCallback((convKey, msg) => {
+    setMessagesByKey((prev) => {
+      const list = prev[convKey] || [];
+      if (list.some((m) => m.id === msg.id)) return prev;
+      return { ...prev, [convKey]: [...list.slice(-249), msg] };
+    });
+  }, []);
+
+  // Broadcast signed PGP Identity handshake to peer(s)
+  const announceIdentity = useCallback(async (targetNetId = null) => {
+    const id = identityRef.current;
+    const prof = profileRef.current;
+    const net = netRef.current;
+    if (!id || !net) return;
+    const srv = serversRef.current.find((s) => s.id === activeRef.current.activeServerId) || serversRef.current[0];
+    const ts = Date.now();
+    const challengeText = `CIPHERCORD-ID|${id.fingerprint}|${prof.username}|${ts}`;
+    try {
+      const proofSig = await signIdentityProof({
+        challengeText,
+        privateKeyArmored: id.privateKeyArmored,
+        passphrase: passphraseRef.current,
+      });
+      const pkt = {
+        kind: "cc_identity",
+        username: prof.username,
+        bio: prof.bio || "",
+        avatarColor: prof.avatarColor,
+        publicKeyArmored: id.publicKeyArmored,
+        fingerprint: id.fingerprint,
+        voiceChannelId: net.voice.getState().voiceChannelId,
+        roomCode: srv?.roomCode || "MAIN",
+        channels: (srv?.channels || []).filter((c) => c.type === "text").map((c) => ({ id: c.id, name: c.name, topic: c.topic })),
+        ts,
+        proofSig,
+      };
+      if (targetNetId) net.sendJsonToPeer(targetNetId, pkt);
+      else net.broadcastJson(pkt);
+    } catch (e) {
+      console.warn("Identity announce failed:", e);
+    }
+  }, []);
+
+  // Handle incoming P2P chunked messages
+  const handleIncomingP2P = useCallback(
+    async (obj, fromNetId, bridged) => {
+      const myIdObj = identityRef.current;
+      if (!obj || typeof obj !== "object") return;
+
+      // 1. Signed PGP Identity Handshake
+      if (obj.kind === "cc_identity") {
+        if (!obj.publicKeyArmored || !obj.fingerprint || !obj.proofSig) return;
+        try {
+          const parsed = await parsePublicKey(obj.publicKeyArmored);
+          if (parsed.fingerprint !== String(obj.fingerprint).toUpperCase()) return;
+          if (myIdObj && parsed.fingerprint === myIdObj.fingerprint) return;
+          const challengeText = `CIPHERCORD-ID|${parsed.fingerprint}|${obj.username}|${obj.ts}`;
+          const valid = await verifyIdentityProof({
+            challengeText,
+            signatureArmored: obj.proofSig,
+            publicKeyArmored: obj.publicKeyArmored,
+          });
+          if (!valid) return;
+
+          const prevFp = netIdToFpRef.current.get(fromNetId);
+          const isNewForSession = prevFp !== parsed.fingerprint;
+          netIdToFpRef.current.set(fromNetId, parsed.fingerprint);
+
+          setContacts((prev) => {
+            const existing = prev[parsed.fingerprint];
+            return {
+              ...prev,
+              [parsed.fingerprint]: {
+                fingerprint: parsed.fingerprint,
+                username: String(obj.username || "Peer").slice(0, 32),
+                bio: String(obj.bio || "").slice(0, 140),
+                avatarColor: obj.avatarColor || existing?.avatarColor || randomAvatarColor(),
+                publicKeyArmored: obj.publicKeyArmored,
+                trusted: existing?.trusted || false,
+                lastSeen: Date.now(),
+              },
+            };
+          });
+
+          setOnlineByFp((prev) => ({
+            ...prev,
+            [parsed.fingerprint]: {
+              netId: fromNetId,
+              bridged: !!bridged,
+              voiceChannelId: obj.voiceChannelId || null,
+            },
+          }));
+
+          // Sync any peer-created channels in the same room
+          if (Array.isArray(obj.channels) && obj.roomCode) {
+            setServers((prev) =>
+              prev.map((srv) => {
+                if (srv.roomCode !== obj.roomCode) return srv;
+                const existingIds = new Set(srv.channels.map((c) => c.id));
+                const additions = [];
+                for (const c of obj.channels) {
+                  if (c && typeof c.id === "string" && typeof c.name === "string" && !existingIds.has(c.id)) {
+                    existingIds.add(c.id);
+                    additions.push({
+                      id: c.id.slice(0, 32),
+                      name: c.name.slice(0, 32),
+                      type: "text",
+                      topic: String(c.topic || "").slice(0, 120),
+                    });
+                  }
+                }
+                if (additions.length === 0) return srv;
+                return { ...srv, channels: [...srv.channels, ...additions] };
+              })
+            );
+          }
+
+          if (isNewForSession) {
+            void announceIdentity(fromNetId);
+            const curSrv = serversRef.current.find((s) => s.id === activeRef.current.activeServerId);
+            const sysKey = `${curSrv?.roomCode || "MAIN"}:${activeRef.current.activeChannelId || "general"}`;
+            appendMessage(sysKey, {
+              id: `sys_${fromNetId}_${Date.now()}`,
+              system: true,
+              text: `${obj.username} connected over P2P & exchanged OpenPGP key (${shortKeyId(parsed.fingerprint)})`,
+              timestamp: Date.now(),
+            });
+          }
+        } catch (err) {
+          console.warn("Rejected invalid PGP identity:", err);
+        }
+        return;
+      }
+
+      // 2. Typing indicator
+      if (obj.kind === "cc_typing") {
+        const senderFp = netIdToFpRef.current.get(fromNetId);
+        const peer = senderFp ? contactsRef.current[senderFp] : null;
+        if (!peer) return;
+        const convKey =
+          obj.scope === "dm"
+            ? `dm:${senderFp}`
+            : `${obj.roomCode || "MAIN"}:${obj.channelId || "general"}`;
+        setTypingByKey((prev) => {
+          const nextMap = { ...(prev[convKey] || {}), [peer.username]: Date.now() + 3500 };
+          return { ...prev, [convKey]: nextMap };
+        });
+        return;
+      }
+
+      // 3. Encrypted Channel Message OR Encrypted 1-to-1 DM
+      if (obj.kind === "cc_chan_msg" || obj.kind === "cc_dm_msg") {
+        if (!myIdObj || !obj.pgpArmor || !obj.msgId) return;
+        if (seenMsgIdsRef.current.has(obj.msgId)) return;
+        if (obj.kind === "cc_dm_msg" && obj.targetFp && obj.targetFp !== myIdObj.fingerprint) {
+          return; // Not addressed to our PGP key (e.g., passed through broadcast/bridge)
+        }
+        seenMsgIdsRef.current.add(obj.msgId);
+        if (seenMsgIdsRef.current.size > 500) {
+          seenMsgIdsRef.current.delete(seenMsgIdsRef.current.values().next().value);
+        }
+
+        const senderFp = String(obj.senderFp || netIdToFpRef.current.get(fromNetId) || "").toUpperCase();
+        const senderContact = contactsRef.current[senderFp];
+
+        try {
+          const { payload, verified } = await decryptAndVerifyPayload({
+            armoredCiphertext: obj.pgpArmor,
+            myPrivateKeyArmored: myIdObj.privateKeyArmored,
+            passphrase: passphraseRef.current,
+            senderPublicKeyArmored: senderContact?.publicKeyArmored || null,
+          });
+
+          if (payload.type === "reaction") {
+            const targetKey =
+              payload.scope === "dm"
+                ? `dm:${senderFp}`
+                : `${payload.roomCode || "MAIN"}:${payload.channelId || "general"}`;
+            setMessagesByKey((prev) => {
+              const list = prev[targetKey] || [];
+              return {
+                ...prev,
+                [targetKey]: list.map((m) => {
+                  if (m.id !== payload.targetMsgId) return m;
+                  const rx = { ...(m.reactions || {}) };
+                  const arr = new Set(rx[payload.emoji] || []);
+                  if (arr.has(senderFp)) arr.delete(senderFp);
+                  else arr.add(senderFp);
+                  rx[payload.emoji] = [...arr];
+                  return { ...m, reactions: rx };
+                }),
+              };
+            });
+            return;
+          }
+
+          const convKey =
+            obj.kind === "cc_dm_msg"
+              ? `dm:${senderFp}`
+              : `${payload.roomCode || obj.roomCode || "MAIN"}:${payload.channelId || obj.channelId || "general"}`;
+
+          appendMessage(convKey, {
+            id: obj.msgId,
+            text: payload.text || "",
+            gif: payload.gif || null,
+            replyTo: payload.replyTo || null,
+            timestamp: payload.timestamp || Date.now(),
+            authorName: senderContact?.username || payload.authorName || "Peer",
+            authorColor: senderContact?.avatarColor || payload.authorColor || "#5865f2",
+            authorFp: senderFp,
+            authorPubKey: senderContact?.publicKeyArmored || null,
+            verified,
+            pgpArmor: obj.pgpArmor,
+            recipientCount: obj.recipientCount || 2,
+            reactions: {},
+          });
+
+          // Clear typing indicator for sender
+          if (senderContact?.username) {
+            setTypingByKey((prev) => {
+              if (!prev[convKey]) return prev;
+              const copy = { ...prev[convKey] };
+              delete copy[senderContact.username];
+              return { ...prev, [convKey]: copy };
+            });
+          }
+
+          // Track unread counters if user is looking elsewhere
+          const cur = activeRef.current;
+          if (obj.kind === "cc_dm_msg") {
+            if (cur.mode !== "dm" || cur.activeDmFp !== senderFp) {
+              setUnreadDms((prev) => ({ ...prev, [senderFp]: (prev[senderFp] || 0) + 1 }));
+            }
+          } else {
+            const curSrv = serversRef.current.find((s) => s.id === cur.activeServerId);
+            const chanKey = `${curSrv?.id || "srv-main"}:${payload.channelId || obj.channelId || "general"}`;
+            if (cur.mode !== "server" || cur.activeChannelId !== (payload.channelId || obj.channelId)) {
+              setUnreadChannels((prev) => ({ ...prev, [chanKey]: (prev[chanKey] || 0) + 1 }));
+            }
+          }
+        } catch (err) {
+          console.warn("Could not decrypt incoming PGP payload:", err);
+        }
+      }
+    },
+    [announceIdentity, appendMessage]
+  );
+
+  // Boot zero-server P2P WebRTC mesh netcode
+  useEffect(() => {
+    const net = createP2PNet({
+      onStateChange: (snap) => setNetState(snap),
+      onPeerJoin: (peerNetId) => {
+        void announceIdentity(peerNetId);
+      },
+      onPeerLeave: (peerNetId) => {
+        const fp = netIdToFpRef.current.get(peerNetId);
+        netIdToFpRef.current.delete(peerNetId);
+        if (fp) {
+          setOnlineByFp((prev) => {
+            if (!prev[fp]) return prev;
+            const next = { ...prev };
+            delete next[fp];
+            return next;
+          });
+        }
+      },
+      onMessage: (obj, fromId, bridged) => {
+        void handleIncomingP2P(obj, fromId, bridged);
+      },
+    });
+    netRef.current = net;
+    net.start();
+    return () => {
+      net.destroy();
+      netRef.current = null;
+    };
+  }, [announceIdentity, handleIncomingP2P]);
+
+  // Announce identity as soon as keypair finishes generating
+  useEffect(() => {
+    if (identity && netRef.current) {
+      void announceIdentity();
+    }
+  }, [identity, announceIdentity]);
+
+  // Periodically prune expired typing indicators
+  useEffect(() => {
+    const id = setInterval(() => {
+      const now = Date.now();
+      setTypingByKey((prev) => {
+        let changed = false;
+        const next = {};
+        for (const [k, map] of Object.entries(prev)) {
+          const kept = {};
+          for (const [u, exp] of Object.entries(map)) {
+            if (exp > now) kept[u] = exp;
+            else changed = true;
+          }
+          if (Object.keys(kept).length > 0) next[k] = kept;
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Build enriched member lists combining contacts + live P2P RTT/bridge state
+  const { onlinePeers, offlineContacts, dmContacts, selfMember } = useMemo(() => {
+    const rttByNetId = new Map((netState.peers || []).map((p) => [p.id, p]));
+    const online = [];
+    const offline = [];
+
+    for (const c of Object.values(contacts)) {
+      if (identity && c.fingerprint === identity.fingerprint) continue;
+      const live = onlineByFp[c.fingerprint];
+      const netPeer = live ? rttByNetId.get(live.netId) : null;
+      const enriched = {
+        ...c,
+        online: !!live,
+        netId: live?.netId || null,
+        rttMs: netPeer ? netPeer.rttMs : -1,
+        bridged: netState.transportKind === "mesh" && !!(live?.bridged || (netPeer && !netPeer.directOpen)),
+        voiceChannelId: live?.voiceChannelId || null,
+      };
+      if (enriched.online) online.push(enriched);
+      else offline.push(enriched);
+    }
+
+    online.sort((a, b) => a.username.localeCompare(b.username));
+    offline.sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
+
+    const selfObj = {
+      isSelf: true,
+      username: profile.username,
+      bio: profile.bio,
+      avatarColor: profile.avatarColor,
+      fingerprint: identity?.fingerprint || "",
+      publicKeyArmored: identity?.publicKeyArmored || "",
+      trusted: true,
+      online: true,
+    };
+
+    return {
+      onlinePeers: online,
+      offlineContacts: offline,
+      dmContacts: [...online, ...offline],
+      selfMember: selfObj,
+    };
+  }, [contacts, onlineByFp, netState.peers, identity, profile]);
+
+  const activeDmPeer = useMemo(
+    () => dmContacts.find((c) => c.fingerprint === activeDmFp) || null,
+    [dmContacts, activeDmFp]
+  );
+
+  // Encrypt and send message (text and/or GIF) to active Channel or DM
+  const sendEncryptedContent = useCallback(
+    async ({ text = "", gif = null, replyTo = null }) => {
+      if (!identity) {
+        showToast("Generating your OpenPGP keypair — try again in a moment");
+        return;
+      }
+
+      // Auto-detect pasted GIF URLs in text
+      let finalText = text;
+      let finalGif = gif;
+      if (!finalGif && isGifUrl(finalText)) {
+        finalGif = { url: finalText.trim(), title: "Linked GIF", isDataUrl: false };
+        finalText = "";
+      }
+
+      const msgId = makeMsgId();
+      const timestamp = Date.now();
+      const roomCode = activeServer?.roomCode || "MAIN";
+      const channelId = activeChannel?.id || "general";
+
+      const innerPayload = {
+        v: 1,
+        scope: mode === "dm" ? "dm" : "channel",
+        roomCode,
+        channelId,
+        msgId,
+        text: finalText,
+        gif: finalGif,
+        replyTo,
+        timestamp,
+        authorName: profile.username,
+        authorColor: profile.avatarColor,
+        authorFp: identity.fingerprint,
+      };
+
+      try {
+        let recipientKeys = [];
+        if (mode === "dm") {
+          if (!activeDmPeer) return;
+          recipientKeys = [activeDmPeer.publicKeyArmored];
+        } else {
+          recipientKeys = onlinePeers.map((p) => p.publicKeyArmored).filter(Boolean);
+        }
+
+        const { armoredCiphertext, recipientCount } = await encryptAndSignPayload({
+          payloadObj: innerPayload,
+          recipientPublicKeysArmored: recipientKeys,
+          myPublicKeyArmored: identity.publicKeyArmored,
+          myPrivateKeyArmored: identity.privateKeyArmored,
+          passphrase,
+        });
+
+        seenMsgIdsRef.current.add(msgId);
+
+        if (mode === "dm") {
+          if (activeDmPeer.netId) {
+            netRef.current?.sendJsonToPeer(activeDmPeer.netId, {
+              kind: "cc_dm_msg",
+              msgId,
+              senderFp: identity.fingerprint,
+              targetFp: activeDmPeer.fingerprint,
+              recipientCount,
+              pgpArmor: armoredCiphertext,
+            });
+          } else {
+            showToast(`${activeDmPeer.username} is offline — encrypted locally; send when they connect P2P.`);
+          }
+        } else {
+          netRef.current?.broadcastJson({
+            kind: "cc_chan_msg",
+            roomCode,
+            channelId,
+            msgId,
+            senderFp: identity.fingerprint,
+            recipientCount,
+            pgpArmor: armoredCiphertext,
+          });
+        }
+
+        appendMessage(activeConvKey, {
+          id: msgId,
+          text: finalText,
+          gif: finalGif,
+          replyTo,
+          timestamp,
+          authorName: profile.username,
+          authorColor: profile.avatarColor,
+          authorFp: identity.fingerprint,
+          authorPubKey: identity.publicKeyArmored,
+          verified: true,
+          pgpArmor: armoredCiphertext,
+          recipientCount,
+          reactions: {},
+        });
+      } catch (err) {
+        console.error("PGP encrypt/send error:", err);
+        showToast("Encryption error: " + (err.message || err));
+      }
+    },
+    [identity, passphrase, mode, activeServer, activeChannel, activeDmPeer, activeConvKey, onlinePeers, profile, appendMessage, showToast]
+  );
+
+  const handleUploadGifFile = useCallback(
+    async (file) => {
+      if (!file) return;
+      if (file.size > 600 * 1024) {
+        showToast("Media file must be <= 600 KB for zero-server P2P WebRTC chunking.");
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        if (!dataUrl.startsWith("data:image/")) return;
+        void sendEncryptedContent({
+          gif: { url: dataUrl, title: file.name, isDataUrl: true },
+        });
+      };
+      reader.readAsDataURL(file);
+    },
+    [sendEncryptedContent, showToast]
+  );
+
+  const handleToggleReaction = useCallback(
+    async (targetMsgId, emoji) => {
+      if (!identity) return;
+      // Apply locally
+      setMessagesByKey((prev) => {
+        const list = prev[activeConvKey] || [];
+        return {
+          ...prev,
+          [activeConvKey]: list.map((m) => {
+            if (m.id !== targetMsgId) return m;
+            const rx = { ...(m.reactions || {}) };
+            const arr = new Set(rx[emoji] || []);
+            if (arr.has(identity.fingerprint)) arr.delete(identity.fingerprint);
+            else arr.add(identity.fingerprint);
+            rx[emoji] = [...arr];
+            return { ...m, reactions: rx };
+          }),
+        };
+      });
+
+      // Encrypt & transmit reaction
+      try {
+        const recipientKeys =
+          mode === "dm"
+            ? activeDmPeer
+              ? [activeDmPeer.publicKeyArmored]
+              : []
+            : onlinePeers.map((p) => p.publicKeyArmored).filter(Boolean);
+        if (recipientKeys.length === 0) return;
+
+        const { armoredCiphertext } = await encryptAndSignPayload({
+          payloadObj: {
+            v: 1,
+            type: "reaction",
+            scope: mode === "dm" ? "dm" : "channel",
+            roomCode: activeServer?.roomCode || "MAIN",
+            channelId: activeChannel?.id || "general",
+            targetMsgId,
+            emoji,
+          },
+          recipientPublicKeysArmored: recipientKeys,
+          myPublicKeyArmored: identity.publicKeyArmored,
+          myPrivateKeyArmored: identity.privateKeyArmored,
+          passphrase,
+        });
+
+        const msgId = makeMsgId();
+        if (mode === "dm" && activeDmPeer?.netId) {
+          netRef.current?.sendJsonToPeer(activeDmPeer.netId, {
+            kind: "cc_dm_msg",
+            msgId,
+            senderFp: identity.fingerprint,
+            targetFp: activeDmPeer.fingerprint,
+            pgpArmor: armoredCiphertext,
+          });
+        } else {
+          netRef.current?.broadcastJson({
+            kind: "cc_chan_msg",
+            roomCode: activeServer?.roomCode || "MAIN",
+            channelId: activeChannel?.id || "general",
+            msgId,
+            senderFp: identity.fingerprint,
+            pgpArmor: armoredCiphertext,
+          });
+        }
+      } catch (_) {}
+    },
+    [identity, passphrase, activeConvKey, mode, activeDmPeer, onlinePeers, activeServer, activeChannel]
+  );
+
+  const lastTypingSentRef = useRef(0);
+  const handleTyping = useCallback(() => {
+    const now = Date.now();
+    if (now - lastTypingSentRef.current < 1800) return;
+    lastTypingSentRef.current = now;
+    if (mode === "dm" && activeDmPeer?.netId) {
+      netRef.current?.sendJsonToPeer(activeDmPeer.netId, { kind: "cc_typing", scope: "dm" });
+    } else if (mode === "server") {
+      netRef.current?.broadcastJson({
+        kind: "cc_typing",
+        scope: "channel",
+        roomCode: activeServer?.roomCode || "MAIN",
+        channelId: activeChannel?.id || "general",
+      });
+    }
+  }, [mode, activeDmPeer, activeServer, activeChannel]);
+
+  // Server & channel management
+  function handleSelectServer(srvId) {
+    const target = servers.find((s) => s.id === srvId);
+    if (!target) return;
+    setMode("server");
+    setActiveServerId(srvId);
+    const firstText = target.channels.find((c) => c.type === "text")?.id || "general";
+    setActiveChannelId(firstText);
+    setMobileDrawerOpen(false);
+    if (netRef.current && target.roomCode !== netState.room) {
+      setOnlineByFp({});
+      netIdToFpRef.current.clear();
+      if (netState.transportKind === "tabs") netRef.current.joinTabs(target.roomCode);
+      else netRef.current.joinMesh(target.roomCode);
+    }
+  }
+
+  function handleCreateServer({ name, roomCode }) {
+    const existing = servers.find((s) => s.roomCode === roomCode);
+    if (existing) {
+      handleSelectServer(existing.id);
+      showToast(`Switched to existing room ${roomCode}`);
+      return;
+    }
+    const newSrv = {
+      id: `srv_${Date.now().toString(36)}`,
+      name,
+      roomCode,
+      iconText: name.slice(0, 2).toUpperCase(),
+      accent: randomAvatarColor(),
+      channels: [
+        { id: "general", name: "general", type: "text", topic: `PGP-encrypted lobby for P2P Room ${roomCode}` },
+        { id: "gifs", name: "gifs", type: "text", topic: "Encrypted GIFs and reactions" },
+        { id: "voice-main", name: "Voice Room", type: "voice", topic: "P2P WebRTC Voice" },
+      ],
+    };
+    setServers((prev) => [...prev, newSrv]);
+    setMode("server");
+    setActiveServerId(newSrv.id);
+    setActiveChannelId("general");
+    setOnlineByFp({});
+    netIdToFpRef.current.clear();
+    if (netState.transportKind === "tabs") netRef.current?.joinTabs(roomCode);
+    else netRef.current?.joinMesh(roomCode);
+    showToast(`Joined P2P Room ${roomCode}`);
+  }
+
+  function handleCreateChannel({ name, topic }) {
+    const id = name;
+    setServers((prev) =>
+      prev.map((srv) => {
+        if (srv.id !== activeServer?.id) return srv;
+        if (srv.channels.some((c) => c.id === id)) return srv;
+        return {
+          ...srv,
+          channels: [...srv.channels, { id, name, type: "text", topic: topic || `Encrypted #${name} channel` }],
+        };
+      })
+    );
+    setActiveChannelId(id);
+    setTimeout(() => void announceIdentity(), 60);
+    showToast(`Created #${name} & synced to P2P room`);
+  }
+
+  async function handleAddContact({ username, publicKeyArmored }) {
+    const parsed = await parsePublicKey(publicKeyArmored);
+    const displayName = username || parsed.userId.split("<")[0].trim() || `Peer ${parsed.keyId}`;
+    setContacts((prev) => ({
+      ...prev,
+      [parsed.fingerprint]: {
+        fingerprint: parsed.fingerprint,
+        username: displayName.slice(0, 32),
+        bio: "Manually imported PGP contact",
+        avatarColor: prev[parsed.fingerprint]?.avatarColor || randomAvatarColor(),
+        publicKeyArmored,
+        trusted: true,
+        lastSeen: Date.now(),
+      },
+    }));
+    setMode("dm");
+    setActiveDmFp(parsed.fingerprint);
+    showToast(`Imported & verified PGP key for ${displayName}`);
+  }
+
+  function handleToggleTrust(fp) {
+    setContacts((prev) => {
+      const c = prev[fp];
+      if (!c) return prev;
+      return { ...prev, [fp]: { ...c, trusted: !c.trusted } };
+    });
+    setPopoutUser((u) => (u && u.fingerprint === fp ? { ...u, trusted: !u.trusted } : u));
+    showToast("Updated PGP key verification status");
+  }
+
+  function handleToggleFavoriteGif(gif) {
+    setFavoriteGifs((prev) => {
+      const exists = prev.some((g) => g.url === gif.url);
+      if (exists) return prev.filter((g) => g.url !== gif.url);
+      return [{ id: gif.id || gif.url, title: gif.title || "GIF", url: gif.url }, ...prev.slice(0, 49)];
+    });
+  }
+
+  const activeMessages = messagesByKey[activeConvKey] || [];
+  const activeTypingUsers = Object.keys(typingByKey[activeConvKey] || {});
+  const voicePeers = onlinePeers.filter((p) => p.voiceChannelId && p.voiceChannelId === netState.voice?.voiceChannelId);
+
+  return (
+    <div className={`cc-shell${mobileDrawerOpen ? " drawer-open" : ""}`}>
+      <div className="cc-mobile-backdrop" onClick={() => setMobileDrawerOpen(false)} />
+
+      {/* 1. Leftmost 72px Discord Server Rail */}
+      <ServerRail
+        mode={mode}
+        servers={servers}
+        activeServerId={activeServer?.id}
+        unreadDms={unreadDms}
+        dmContacts={dmContacts}
+        netState={netState}
+        onSelectHome={() => {
+          setMode("dm");
+          if (!activeDmFp && dmContacts[0]) setActiveDmFp(dmContacts[0].fingerprint);
+        }}
+        onSelectDmPeer={(fp) => {
+          setMode("dm");
+          setActiveDmFp(fp);
+          setUnreadDms((prev) => ({ ...prev, [fp]: 0 }));
+          setMobileDrawerOpen(false);
+        }}
+        onSelectServer={handleSelectServer}
+        onOpenCreateServer={() => setCreateModal("server")}
+        onOpenNetwork={() => setNetworkOpen(true)}
+      />
+
+      {/* 2. 240px Channels / DMs Sidebar + Voice Bar + User Area */}
+      <ChannelSidebar
+        mode={mode}
+        activeServer={activeServer}
+        activeChannelId={activeChannel?.id}
+        activeDmFp={activeDmFp}
+        dmContacts={dmContacts}
+        unreadChannels={unreadChannels}
+        unreadDms={unreadDms}
+        identity={identity}
+        profile={profile}
+        netState={netState}
+        voicePeers={voicePeers}
+        onSelectChannel={(cid) => {
+          setMode("server");
+          setActiveChannelId(cid);
+          setUnreadChannels((prev) => ({ ...prev, [`${activeServer?.id}:${cid}`]: 0 }));
+          setMobileDrawerOpen(false);
+        }}
+        onSelectDm={(fp) => {
+          setMode("dm");
+          setActiveDmFp(fp);
+          setUnreadDms((prev) => ({ ...prev, [fp]: 0 }));
+          setMobileDrawerOpen(false);
+        }}
+        onOpenCreateChannel={() => setCreateModal("channel")}
+        onOpenAddContact={() => setCreateModal("contact")}
+        onOpenNetwork={() => setNetworkOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onJoinVoice={async (vcId) => {
+          await netRef.current?.voice.joinVoiceChannel(vcId);
+          void announceIdentity();
+          showToast("Joined P2P Voice Channel");
+        }}
+        onLeaveVoice={async () => {
+          await netRef.current?.voice.leaveVoiceChannel();
+          void announceIdentity();
+        }}
+        onToggleMic={() => netRef.current?.voice.toggleMic()}
+        onToggleDeafen={() => netRef.current?.voice.toggleDeafen()}
+        onCopyRoomCode={() => {
+          const code = activeServer?.roomCode || "MAIN";
+          navigator.clipboard?.writeText(code);
+          showToast(`Copied P2P Room Code: ${code}`);
+        }}
+      />
+
+      {/* 3 & 4. Main Chat Area + Toggleable Right Member List */}
+      <div className="cc-body-row" style={{ flex: 1, minWidth: 0 }}>
+        <ChatArea
+          mode={mode}
+          activeServer={activeServer}
+          activeChannel={activeChannel}
+          activeDmPeer={activeDmPeer}
+          messages={activeMessages}
+          selfMember={selfMember}
+          onlinePeerCount={onlinePeers.length}
+          typingUsers={activeTypingUsers}
+          showMembers={showMembers}
+          favoriteGifs={favoriteGifs}
+          gifApiConfig={gifApiConfig}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          onToggleMembers={() => setShowMembers((v) => !v)}
+          onToggleMobileDrawer={() => setMobileDrawerOpen((v) => !v)}
+          onOpenNetwork={() => setNetworkOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onSelectUser={(u) => {
+            if (!u) return;
+            const enriched = u.isSelf ? selfMember : dmContacts.find((c) => c.fingerprint === u.fingerprint) || u;
+            setPopoutUser(enriched);
+          }}
+          onInspectPgp={(m) => setInspectMessage(m)}
+          onSendMessage={(text, replyTo) => sendEncryptedContent({ text, replyTo })}
+          onSendGif={(gif) => sendEncryptedContent({ gif })}
+          onUploadGifFile={handleUploadGifFile}
+          onToggleReaction={handleToggleReaction}
+          onToggleFavoriteGif={handleToggleFavoriteGif}
+          onTyping={handleTyping}
+        />
+
+        <MemberList
+          visible={showMembers && mode === "server"}
+          mobileOpen={showMembers && mode === "server"}
+          selfMember={selfMember}
+          onlinePeers={onlinePeers}
+          offlineContacts={offlineContacts}
+          anchorId={netState.anchorId}
+          myNetId={netState.myId}
+          onSelectUser={(u) => setPopoutUser(u)}
+        />
+      </div>
+
+      {/* Native <dialog> Modals */}
+      <PgpInspectorModal
+        message={inspectMessage}
+        onClose={() => setInspectMessage(null)}
+        onToast={showToast}
+      />
+
+      <UserPopoutModal
+        user={popoutUser}
+        onClose={() => setPopoutUser(null)}
+        onStartDm={(fp) => {
+          setMode("dm");
+          setActiveDmFp(fp);
+          setUnreadDms((prev) => ({ ...prev, [fp]: 0 }));
+        }}
+        onToggleTrust={handleToggleTrust}
+        onToast={showToast}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        profile={profile}
+        identity={identity}
+        gifApiConfig={gifApiConfig}
+        onUpdateProfile={(next) => {
+          setProfile(next);
+          setTimeout(() => void announceIdentity(), 50);
+        }}
+        onRegenerateKey={async (algo) => {
+          const fresh = await generatePgpIdentity({ username: profile.username, algorithm: algo });
+          setPassphrase("");
+          setIdentity(fresh);
+          setTimeout(() => void announceIdentity(), 50);
+        }}
+        onImportPrivateKey={async (privArmor, pass) => {
+          const imported = await importPgpKeypair({ privateKeyArmored: privArmor, passphrase: pass });
+          setPassphrase(pass || "");
+          setIdentity(imported);
+          if (imported.nameFromKey) {
+            setProfile((p) => ({ ...p, username: imported.nameFromKey.slice(0, 32) }));
+          }
+          setTimeout(() => void announceIdentity(), 50);
+        }}
+        onUpdateGifApi={(cfg) => setGifApiConfig(cfg)}
+        onToast={showToast}
+      />
+
+      <NetworkModal
+        open={networkOpen}
+        onClose={() => setNetworkOpen(false)}
+        netState={netState}
+        onJoinMesh={(room) => {
+          setOnlineByFp({});
+          netIdToFpRef.current.clear();
+          netRef.current?.joinMesh(room || activeServer?.roomCode || "MAIN");
+        }}
+        onJoinTabs={(room) => {
+          setOnlineByFp({});
+          netIdToFpRef.current.clear();
+          netRef.current?.joinTabs(room || activeServer?.roomCode || "MAIN");
+        }}
+        onCreateRtcInvite={() => netRef.current?.rtcCreateInvite()}
+        onAcceptRtcReply={(ans) => netRef.current?.rtcAcceptReply(ans)}
+        onMakeRtcReply={(off) => netRef.current?.rtcMakeReply(off)}
+        onToast={showToast}
+      />
+
+      <CreateRoomModal
+        modalType={createModal}
+        onClose={() => setCreateModal(null)}
+        onCreateServer={handleCreateServer}
+        onCreateChannel={handleCreateChannel}
+        onAddContact={handleAddContact}
+      />
+
+      {toast ? (
+        <div className="cc-toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}
