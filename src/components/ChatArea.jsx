@@ -23,6 +23,7 @@ import { getInitials } from "../utils/storage.js";
 import { shortKeyId } from "../crypto/pgp.js";
 import { renderDiscordMarkdownToHtml, safeSetHtml } from "../utils/sanitize.js";
 import { resolveGifSrc } from "../data/gifCatalog.js";
+import { classifyMediaUrl } from "../utils/mediaPrivacy.js";
 import GifPicker from "./GifPicker.jsx";
 import EmojiPicker from "./EmojiPicker.jsx";
 
@@ -63,6 +64,8 @@ export default function ChatArea({
   messages,
   selfMember,
   onlinePeerCount,
+  ipHidden = true,
+  transportKind = "relay",
   typingUsers,
   showMembers,
   favoriteGifs,
@@ -86,6 +89,7 @@ export default function ChatArea({
   const [draft, setDraft] = useState("");
   const [replyTo, setReplyTo] = useState(null);
   const [dragging, setDragging] = useState(false);
+  const [unlockedUrls, setUnlockedUrls] = useState(() => new Set());
   const feedEndRef = useRef(null);
   const fileInputRef = useRef(null);
   const inputRef = useRef(null);
@@ -203,6 +207,20 @@ export default function ChatArea({
         <div className="cc-header-right">
           <button
             type="button"
+            className={`cc-e2ee-pill${ipHidden ? "" : " solo"}`}
+            title={
+              ipHidden
+                ? "Peer IPs Hidden — Zero WebRTC / STUN (click to view transport)"
+                : "Direct WebRTC P2P — Peers can see each other's IP (click to switch to Privacy Relay)"
+            }
+            onClick={onOpenNetwork}
+          >
+            {ipHidden ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
+            <span>{ipHidden ? "IP Hidden" : "Direct P2P"}</span>
+          </button>
+
+          <button
+            type="button"
             className={`cc-e2ee-pill${mode === "server" && onlinePeerCount === 0 ? " solo" : ""}`}
             title="View PGP Encryption & Identity Settings"
             onClick={mode === "dm" && activeDmPeer ? () => onSelectUser(activeDmPeer) : onOpenSettings}
@@ -223,8 +241,8 @@ export default function ChatArea({
           <button
             type="button"
             className="cc-toolbar-btn"
-            title="P2P Mesh Network & Transport"
-            aria-label="P2P Mesh Network"
+            title="Network Privacy & Transport"
+            aria-label="Network Privacy & Transport"
             onClick={onOpenNetwork}
           >
             <Radio size={18} />
@@ -268,9 +286,9 @@ export default function ChatArea({
             <p>
               {mode === "dm"
                 ? activeDmPeer
-                  ? `This is the beginning of your 1-to-1 OpenPGP encrypted direct message history with ${activeDmPeer.username}. Every text and GIF is encrypted exclusively to both of your PGP keys and streamed peer-to-peer over WebRTC.`
+                  ? `This is the beginning of your 1-to-1 OpenPGP encrypted direct message history with ${activeDmPeer.username}. Every text and GIF is encrypted exclusively to both of your PGP keys.`
                   : "Pick an online peer from the left sidebar or click any member to start a 1-to-1 OpenPGP encrypted DM."
-                : `This is the start of the #${activeChannel?.name || "general"} channel in ${activeServer?.name || "CipherCord HQ"}. Messages are multi-recipient OpenPGP encrypted and signed before transmission over the zero-server WebRTC mesh.`}
+                : `This is the start of the #${activeChannel?.name || "general"} channel in ${activeServer?.name || "CipherCord HQ"}. Messages are multi-recipient OpenPGP encrypted and signed before leaving your browser.`}
             </p>
             <div className="cc-welcome-badges">
               <span className="cc-info-chip">
@@ -278,8 +296,12 @@ export default function ChatArea({
                 Real OpenPGP.js E2EE + Detached Signatures
               </span>
               <span className="cc-info-chip">
-                <Radio size={14} style={{ color: "#8ea1ff" }} />
-                Zero-Server WebRTC Mesh (WebTorrent + MQTT WSS + 1-Hop Bridge)
+                <Radio size={14} style={{ color: ipHidden ? "var(--green-text)" : "#8ea1ff" }} />
+                {transportKind === "relay"
+                  ? "Privacy Relay Active — Peer IPs Hidden (Zero WebRTC)"
+                  : transportKind === "tabs"
+                  ? "Browser Tabs Local Mode (Zero Network)"
+                  : "Direct WebRTC Mesh + 1-Hop Bridge"}
               </span>
               {mode === "server" && activeServer ? (
                 <span className="cc-info-chip">
@@ -307,8 +329,6 @@ export default function ChatArea({
               prev.authorFp !== msg.authorFp ||
               msg.timestamp - prev.timestamp > 5 * 60 * 1000 ||
               !!msg.replyTo;
-
-            const isFavGif = msg.gif ? favUrls.has(msg.gif.url) : false;
 
             return (
               <article key={msg.id} className={`cc-msg-row${isGroupStart ? " group-start" : ""}`}>
@@ -427,7 +447,39 @@ export default function ChatArea({
 
                 {msg.gif ? (() => {
                   const gifSrc = resolveGifSrc(msg.gif);
+                  const mediaInfo = classifyMediaUrl(gifSrc);
+                  const isUnlocked = mediaInfo.safeAutoLoad || unlockedUrls.has(gifSrc);
                   const favNow = favUrls.has(gifSrc);
+
+                  if (!isUnlocked) {
+                    return (
+                      <div className="cc-card" style={{ marginTop: 6, maxWidth: 360 }}>
+                        <div className="cc-row" style={{ marginBottom: 6, color: "var(--yellow)", fontSize: 12.5, fontWeight: 600 }}>
+                          <ShieldAlert size={15} />
+                          <span>External Media Blocked (IP Protection)</span>
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 8 }}>
+                          Auto-loading images from <strong style={{ color: "var(--text-normal)" }}>{mediaInfo.host}</strong>{" "}
+                          would reveal your IP address to that host.
+                        </div>
+                        <button
+                          type="button"
+                          className="cc-btn secondary"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          onClick={() =>
+                            setUnlockedUrls((prev) => {
+                              const next = new Set(prev);
+                              next.add(gifSrc);
+                              return next;
+                            })
+                          }
+                        >
+                          Load Once from {mediaInfo.host}
+                        </button>
+                      </div>
+                    );
+                  }
+
                   return (
                     <div className="cc-gif-card">
                       <img src={gifSrc} alt={msg.gif.title || "GIF"} />
@@ -446,7 +498,7 @@ export default function ChatArea({
                         <span>{msg.gif.title || "GIF"}</span>
                         <span style={{ color: "var(--green-text)", display: "inline-flex", alignItems: "center", gap: 3 }}>
                           <Lock size={10} />
-                          {msg.gif.isDataUrl ? "E2EE P2P Upload" : "PGP Payload"}
+                          {msg.gif.isDataUrl ? "E2EE Upload" : "PGP Payload"}
                         </span>
                       </div>
                     </div>

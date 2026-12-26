@@ -8,6 +8,7 @@ export default function MemberList({
   selfMember,
   onlinePeers,
   offlineContacts,
+  transportKind = "relay",
   anchorId,
   myNetId,
   onSelectUser,
@@ -28,7 +29,7 @@ export default function MemberList({
           <div className="cc-member-name">
             <span>{selfMember.username}</span>
             <span style={{ fontSize: 10, color: "var(--text-muted)", fontWeight: 500 }}>(you)</span>
-            {anchorId === myNetId && onlinePeers.length > 0 ? (
+            {transportKind === "mesh" && anchorId === myNetId && onlinePeers.length > 0 ? (
               <Crown size={12} style={{ color: "var(--yellow)" }} title="Mesh Anchor" />
             ) : null}
           </div>
@@ -54,12 +55,14 @@ export default function MemberList({
               ) : (
                 <KeyRound size={12} style={{ color: "var(--yellow)", flexShrink: 0 }} title="PGP Key Exchanged (Unverified)" />
               )}
-              {anchorId === p.netId ? (
+              {transportKind === "mesh" && anchorId === p.netId ? (
                 <Crown size={12} style={{ color: "var(--yellow)", flexShrink: 0 }} title="Mesh Anchor" />
               ) : null}
             </div>
             <div className="cc-member-sub">
-              {p.bridged ? (
+              {transportKind === "relay" ? (
+                <span className="cc-rtt-tag">Relay</span>
+              ) : p.bridged ? (
                 <span className="cc-rtt-tag" style={{ color: "#c5ceff" }}>
                   <Waypoints size={10} style={{ verticalAlign: "middle", marginRight: 2 }} />
                   1-hop

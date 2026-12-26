@@ -18,6 +18,7 @@ import {
   randomAvatarColor,
 } from "./utils/storage.js";
 import { isGifUrl } from "./utils/sanitize.js";
+import { makeDmTargetHint } from "./utils/mediaPrivacy.js";
 import ServerRail from "./components/ServerRail.jsx";
 import ChannelSidebar from "./components/ChannelSidebar.jsx";
 import ChatArea from "./components/ChatArea.jsx";
@@ -402,6 +403,10 @@ export default function App() {
         const senderFp = netIdToFpRef.current.get(fromNetId);
         const peer = senderFp ? contactsRef.current[senderFp] : null;
         if (!peer) return;
+        if (obj.scope === "dm" && obj.targetHint && myIdObj) {
+          const expected = await makeDmTargetHint(obj.nonce || "typing", myIdObj.fingerprint);
+          if (obj.targetHint !== expected) return;
+        }
         const convKey =
           obj.scope === "dm"
             ? `dm:${senderFp}`
@@ -417,8 +422,13 @@ export default function App() {
       if (obj.kind === "cc_chan_msg" || obj.kind === "cc_dm_msg") {
         if (!myIdObj || !obj.pgpArmor || !obj.msgId) return;
         if (seenMsgIdsRef.current.has(obj.msgId)) return;
-        if (obj.kind === "cc_dm_msg" && obj.targetFp && obj.targetFp !== myIdObj.fingerprint) {
-          return; // Not addressed to our PGP key (e.g., passed through broadcast/bridge)
+        if (obj.kind === "cc_dm_msg") {
+          if (obj.targetHint) {
+            const expectedHint = await makeDmTargetHint(obj.msgId, myIdObj.fingerprint);
+            if (obj.targetHint !== expectedHint) return;
+          } else if (obj.targetFp && obj.targetFp !== myIdObj.fingerprint) {
+            return;
+          }
         }
         seenMsgIdsRef.current.add(obj.msgId);
         if (seenMsgIdsRef.current.size > 500) {
@@ -676,16 +686,17 @@ export default function App() {
 
         if (mode === "dm") {
           if (activeDmPeer.netId) {
+            const targetHint = await makeDmTargetHint(msgId, activeDmPeer.fingerprint);
             netRef.current?.sendJsonToPeer(activeDmPeer.netId, {
               kind: "cc_dm_msg",
               msgId,
               senderFp: identity.fingerprint,
-              targetFp: activeDmPeer.fingerprint,
+              targetHint,
               recipientCount,
               pgpArmor: armoredCiphertext,
             });
           } else {
-            showToast(`${activeDmPeer.username} is offline — encrypted locally; send when they connect P2P.`);
+            showToast(`${activeDmPeer.username} is offline — encrypted locally; send when they connect.`);
           }
         } else {
           netRef.current?.broadcastJson({
@@ -726,7 +737,7 @@ export default function App() {
     async (file) => {
       if (!file) return;
       if (file.size > 600 * 1024) {
-        showToast("Media file must be <= 600 KB for zero-server P2P WebRTC chunking.");
+        showToast("Media file must be <= 600 KB for zero-server chunked transfer.");
         return;
       }
       const reader = new FileReader();
@@ -790,11 +801,12 @@ export default function App() {
 
         const msgId = makeMsgId();
         if (mode === "dm" && activeDmPeer?.netId) {
+          const targetHint = await makeDmTargetHint(msgId, activeDmPeer.fingerprint);
           netRef.current?.sendJsonToPeer(activeDmPeer.netId, {
             kind: "cc_dm_msg",
             msgId,
             senderFp: identity.fingerprint,
-            targetFp: activeDmPeer.fingerprint,
+            targetHint,
             pgpArmor: armoredCiphertext,
           });
         } else {
@@ -818,7 +830,10 @@ export default function App() {
     if (now - lastTypingSentRef.current < 1800) return;
     lastTypingSentRef.current = now;
     if (mode === "dm" && activeDmPeer?.netId) {
-      netRef.current?.sendJsonToPeer(activeDmPeer.netId, { kind: "cc_typing", scope: "dm" });
+      const nonce = String(now);
+      void makeDmTargetHint(nonce, activeDmPeer.fingerprint).then((targetHint) => {
+        netRef.current?.sendJsonToPeer(activeDmPeer.netId, { kind: "cc_typing", scope: "dm", nonce, targetHint });
+      });
     } else if (mode === "server") {
       netRef.current?.broadcastJson({
         kind: "cc_typing",
@@ -842,7 +857,8 @@ export default function App() {
       setOnlineByFp({});
       netIdToFpRef.current.clear();
       if (netState.transportKind === "tabs") netRef.current.joinTabs(target.roomCode);
-      else netRef.current.joinMesh(target.roomCode);
+      else if (netState.transportKind === "mesh") netRef.current.joinMesh(target.roomCode);
+      else netRef.current.joinRelay(target.roomCode);
     }
   }
 
@@ -860,9 +876,9 @@ export default function App() {
       iconText: name.slice(0, 2).toUpperCase(),
       accent: randomAvatarColor(),
       channels: [
-        { id: "general", name: "general", type: "text", topic: `PGP-encrypted lobby for P2P Room ${roomCode}` },
+        { id: "general", name: "general", type: "text", topic: `PGP-encrypted lobby for Room ${roomCode}` },
         { id: "gifs", name: "gifs", type: "text", topic: "Encrypted GIFs and reactions" },
-        { id: "voice-main", name: "Voice Room", type: "voice", topic: "P2P WebRTC Voice" },
+        { id: "voice-main", name: "Voice Room", type: "voice", topic: "Direct WebRTC Voice (optional)" },
       ],
     };
     setServers((prev) => [...prev, newSrv]);
@@ -872,8 +888,9 @@ export default function App() {
     setOnlineByFp({});
     netIdToFpRef.current.clear();
     if (netState.transportKind === "tabs") netRef.current?.joinTabs(roomCode);
-    else netRef.current?.joinMesh(roomCode);
-    showToast(`Joined P2P Room ${roomCode}`);
+    else if (netState.transportKind === "mesh") netRef.current?.joinMesh(roomCode);
+    else netRef.current?.joinRelay(roomCode);
+    showToast(`Joined Room ${roomCode} (IP Hidden)`);
   }
 
   function handleCreateChannel({ name, topic }) {
@@ -992,6 +1009,11 @@ export default function App() {
         onOpenNetwork={() => setNetworkOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onJoinVoice={async (vcId) => {
+          if (netState.transportKind === "relay") {
+            showToast("Voice requires Direct WebRTC (which exposes IPs to peers). Switch mode in Network Settings to opt in.");
+            setNetworkOpen(true);
+            return;
+          }
           await netRef.current?.voice.joinVoiceChannel(vcId);
           void announceIdentity();
           showToast("Joined P2P Voice Channel");
@@ -1005,7 +1027,7 @@ export default function App() {
         onCopyRoomCode={() => {
           const code = activeServer?.roomCode || "MAIN";
           navigator.clipboard?.writeText(code);
-          showToast(`Copied P2P Room Code: ${code}`);
+          showToast(`Copied Room Code: ${code}`);
         }}
       />
 
@@ -1019,6 +1041,8 @@ export default function App() {
           messages={activeMessages}
           selfMember={selfMember}
           onlinePeerCount={onlinePeers.length}
+          ipHidden={!!netState.ipHidden}
+          transportKind={netState.transportKind}
           typingUsers={activeTypingUsers}
           showMembers={showMembers}
           favoriteGifs={favoriteGifs}
@@ -1056,6 +1080,7 @@ export default function App() {
           selfMember={selfMember}
           onlinePeers={onlinePeers}
           offlineContacts={offlineContacts}
+          transportKind={netState.transportKind}
           anchorId={netState.anchorId}
           myNetId={netState.myId}
           onSelectUser={(u) => setPopoutUser(u)}
@@ -1115,6 +1140,11 @@ export default function App() {
         open={networkOpen}
         onClose={() => setNetworkOpen(false)}
         netState={netState}
+        onJoinRelay={(room) => {
+          setOnlineByFp({});
+          netIdToFpRef.current.clear();
+          netRef.current?.joinRelay(room || activeServer?.roomCode || "MAIN");
+        }}
         onJoinMesh={(room) => {
           setOnlineByFp({});
           netIdToFpRef.current.clear();

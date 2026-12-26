@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { Radio, Copy, RefreshCw, Waypoints, Smartphone, Globe, Layers, Link2 } from "lucide-react";
+import { Radio, Copy, RefreshCw, Waypoints, Smartphone, Globe, Layers, Link2, ShieldCheck, ShieldAlert } from "lucide-react";
 import ModalDialog from "./ModalDialog.jsx";
 
 export default function NetworkModal({
   open,
   onClose,
   netState,
+  onJoinRelay,
   onJoinMesh,
   onJoinTabs,
   onCreateRtcInvite,
@@ -21,7 +22,7 @@ export default function NetworkModal({
   const [rtcBusy, setRtcBusy] = useState(false);
   const [rtcMsg, setRtcMsg] = useState("");
 
-  const kind = netState.transportKind || "mesh";
+  const kind = netState.transportKind || "relay";
   const metrics = netState.metrics || {};
 
   async function handleCreateInvite() {
@@ -66,27 +67,70 @@ export default function NetworkModal({
     }
   }
 
+  function joinCurrentKind(room) {
+    if (kind === "tabs") onJoinTabs(room);
+    else if (kind === "mesh") onJoinMesh(room);
+    else onJoinRelay(room);
+  }
+
   return (
     <ModalDialog
       open={open}
       onClose={onClose}
       wide
-      title="P2P Mesh Netcode & Transport"
-      icon={<Radio size={20} style={{ color: "var(--green-text)" }} />}
+      title="Network Privacy & Zero-Server Transport"
+      icon={
+        kind === "relay" || kind === "tabs" ? (
+          <ShieldCheck size={20} style={{ color: "var(--green-text)" }} />
+        ) : (
+          <Radio size={20} style={{ color: "var(--yellow)" }} />
+        )
+      }
       footer={
         <button type="button" className="cc-btn primary" onClick={onClose}>
           Close
         </button>
       }
     >
-      <div className="cc-alert ok">
-        <strong>Zero-Server Distributed WebRTC Mesh:</strong> Direct WebRTC DataChannels paired via 3 public
-        WebTorrent WSS trackers + EMQX MQTT-over-WSS fallback, RTT anchor election, 1-hop NAT bridging, and Android 5G
-        cellular hardening.
-      </div>
+      {kind === "relay" ? (
+        <div className="cc-alert ok">
+          <div className="cc-row" style={{ gap: 6, marginBottom: 4 }}>
+            <ShieldCheck size={16} />
+            <strong>Privacy Relay Active — Peer IPs Hidden (Serverless)</strong>
+          </div>
+          Zero WebRTC / STUN connections are opened, so <strong>other chat users cannot see your IP address</strong>.
+          All messages, DMs, and GIFs are OpenPGP-encrypted before leaving your browser and routed over SHA-256 hashed
+          TLS MQTT topics (works in Tor Browser and behind strict firewalls).
+        </div>
+      ) : kind === "mesh" ? (
+        <div className="cc-alert warn">
+          <div className="cc-row" style={{ gap: 6, marginBottom: 4 }}>
+            <ShieldAlert size={16} />
+            <strong>Direct WebRTC Mesh Active — Voice Enabled (Peer IPs Visible)</strong>
+          </div>
+          Direct browser-to-browser WebRTC enables P2P Voice Chat and lowest latency, but exposes your public IP address
+          to peers in the same shard. Use a VPN or switch back to <strong>Privacy Relay</strong> to hide your IP.
+        </div>
+      ) : (
+        <div className="cc-alert">
+          <strong>{kind === "tabs" ? "Browser Tabs Mode" : "Manual WebRTC Mode"}:</strong>{" "}
+          {kind === "tabs"
+            ? "Messages stay strictly inside your browser across tabs (zero network traffic)."
+            : "Manual SDP copy/paste pairing for direct WebRTC connections without trackers."}
+        </div>
+      )}
 
       {/* Transport Switcher */}
       <div className="cc-row">
+        <button
+          id="net-mode-relay"
+          type="button"
+          className={`cc-btn ${kind === "relay" ? "success" : "secondary"}`}
+          onClick={() => onJoinRelay(roomInput)}
+        >
+          <ShieldCheck size={15} />
+          Privacy Relay (Hide IP)
+        </button>
         <button
           id="net-mode-mesh"
           type="button"
@@ -94,7 +138,7 @@ export default function NetworkModal({
           onClick={() => onJoinMesh(roomInput)}
         >
           <Globe size={15} />
-          Distributed P2P Mesh
+          Direct WebRTC (Voice)
         </button>
         <button
           id="net-mode-tabs"
@@ -103,7 +147,7 @@ export default function NetworkModal({
           onClick={() => onJoinTabs(roomInput)}
         >
           <Layers size={15} />
-          Browser Tabs (Local Test)
+          Browser Tabs
         </button>
         <button
           id="net-mode-rtc"
@@ -112,7 +156,7 @@ export default function NetworkModal({
           onClick={() => setRtcMsg("Use Host or Guest below to exchange compressed WebRTC SDP codes.")}
         >
           <Link2 size={15} />
-          Manual Invite Code
+          Manual Invite
         </button>
       </div>
 
@@ -120,7 +164,7 @@ export default function NetworkModal({
       <div className="cc-card">
         <div className="cc-row">
           <div style={{ flex: 1, minWidth: 160 }}>
-            <div className="cc-label" style={{ marginBottom: 4 }}>P2P Room Code (max 12 alphanumeric)</div>
+            <div className="cc-label" style={{ marginBottom: 4 }}>Room Code (max 12 alphanumeric)</div>
             <input
               type="text"
               maxLength={12}
@@ -134,39 +178,48 @@ export default function NetworkModal({
             type="button"
             className="cc-btn primary"
             style={{ alignSelf: "flex-end" }}
-            onClick={() => (kind === "tabs" ? onJoinTabs(roomInput) : onJoinMesh(roomInput))}
+            onClick={() => joinCurrentKind(roomInput)}
           >
             <RefreshCw size={14} />
             Join Room
           </button>
         </div>
         <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>
-          Status: <strong style={{ color: "var(--text-primary)" }}>{netState.status}</strong> • Shard #{(netState.shard || 0) + 1} •{" "}
-          Peers: <strong>{netState.peers.length}</strong> • Avg RTT:{" "}
-          <strong>{netState.avgRttMs >= 0 ? `${netState.avgRttMs}ms` : "—"}</strong>
+          Status: <strong style={{ color: "var(--text-primary)" }}>{netState.status}</strong> •{" "}
+          Peers: <strong>{netState.peers.length}</strong>
+          {kind === "mesh" ? (
+            <>
+              {" "}• Shard #{(netState.shard || 0) + 1} • Avg RTT:{" "}
+              <strong>{netState.avgRttMs >= 0 ? `${netState.avgRttMs}ms` : "—"}</strong>
+            </>
+          ) : null}
         </div>
+        {metrics.topicHash ? (
+          <div style={{ marginTop: 6, fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--green-text)" }}>
+            Hashed Relay Topic: {metrics.topicHash}
+          </div>
+        ) : null}
       </div>
 
-      {/* Live Mesh Telemetry */}
+      {/* Live Network Telemetry */}
       <div className="cc-card" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
         <div>
-          <div className="cc-label">Signaling Relays</div>
-          <div style={{ fontWeight: 700, marginTop: 2 }}>
-            {netState.trackersUp} / {netState.signalTarget || 4} Up
+          <div className="cc-label">Peer IP Visibility</div>
+          <div style={{ fontWeight: 700, marginTop: 2, color: netState.ipHidden ? "var(--green-text)" : "var(--yellow)" }}>
+            {netState.ipHidden ? "Hidden (Zero WebRTC)" : "Direct WebRTC"}
           </div>
         </div>
         <div>
-          <div className="cc-label">5G Cellular-Safe Profile</div>
+          <div className="cc-label">Active Relays</div>
+          <div style={{ fontWeight: 700, marginTop: 2 }}>
+            {netState.trackersUp} / {netState.signalTarget || 1} Up
+          </div>
+        </div>
+        <div>
+          <div className="cc-label">5G Radio Profile</div>
           <div style={{ fontWeight: 600, marginTop: 2, display: "flex", alignItems: "center", gap: 4 }}>
             <Smartphone size={13} />
-            {metrics.cellularSafe ? "Active (Gentle)" : "Desktop Full"}
-          </div>
-        </div>
-        <div>
-          <div className="cc-label">Mesh Role</div>
-          <div style={{ fontWeight: 600, marginTop: 2, display: "flex", alignItems: "center", gap: 4 }}>
-            <Waypoints size={13} />
-            {netState.isAnchor ? "Shard Anchor" : "Peer Node"}
+            {metrics.cellularSafe ? "Gentle (Safe)" : "Desktop Full"}
           </div>
         </div>
         <div>
@@ -179,16 +232,16 @@ export default function NetworkModal({
 
       {metrics.relays && metrics.relays.length > 0 ? (
         <div className="cc-card">
-          <div className="cc-label" style={{ marginBottom: 6 }}>Signaling Relay Status</div>
+          <div className="cc-label" style={{ marginBottom: 6 }}>Relay Connection Status</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             {metrics.relays.map((r) => (
               <div key={r.url} className="cc-row-between" style={{ fontSize: 12, fontFamily: "var(--font-mono)" }}>
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {r.isMqtt ? "[MQTT] " : "[WT] "}
+                  {r.isMqtt ? "[WSS-MQTT] " : "[WT] "}
                   {r.url}
                 </span>
                 <span style={{ color: r.ready ? "var(--green-text)" : r.connected ? "var(--yellow)" : "var(--text-faint)" }}>
-                  {r.ready ? "READY" : r.connected ? "CONNECTING" : "STANDBY"}
+                  {r.ready ? "ACTIVE" : r.connected ? "CONNECTING" : "FAILOVER STANDBY"}
                 </span>
               </div>
             ))}
@@ -199,7 +252,10 @@ export default function NetworkModal({
       {/* Manual WebRTC Invite / Reply Section */}
       <div className="cc-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="cc-row-between">
-          <strong style={{ fontSize: 14 }}>Manual WebRTC Invite Codes (Firewall Bypass)</strong>
+          <strong style={{ fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
+            <Waypoints size={15} />
+            Manual WebRTC Invite Codes (Trackerless Direct)
+          </strong>
           <button type="button" className="cc-btn secondary" disabled={rtcBusy} onClick={handleCreateInvite}>
             Create Host Invite
           </button>

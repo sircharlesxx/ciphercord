@@ -21,6 +21,7 @@ import {
 } from "./mqtt.js";
 import { encodeInviteCode, decodeInviteCode } from "./inviteCode.js";
 import { createVoiceEngine } from "./voice.js";
+import { hashRoomTopic } from "../utils/mediaPrivacy.js";
 
 export const DEFAULT_TRACKERS = [
   "wss://tracker.openwebtorrent.com",
@@ -28,6 +29,10 @@ export const DEFAULT_TRACKERS = [
   "wss://tracker.files.fm:7073/announce",
 ];
 export const MQTT_SIGNAL_URL = "wss://broker.emqx.io:8084/mqtt";
+export const RELAY_BROKERS = [
+  "wss://broker.emqx.io:8084/mqtt",
+  "wss://broker.hivemq.com:8884/mqtt",
+];
 export const DEFAULT_STUN = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
@@ -57,6 +62,7 @@ const LEN = {
 const MAX_BINARY_MSG = 128;
 export const MAX_SHARDS = 100; // Shards 0..99 (S0000..S9900) => up to 1,200 concurrent users per room
 const MESH_MAX_REMOTES = 11; // Up to 12 users per shard before overflow
+const RELAY_MAX_REMOTES = 63; // Up to 64 users per room in Privacy Relay mode
 const LEGACY_MAX_REMOTES = 15;
 const PEER_TIMEOUT_MS = 14000;
 const KEEPALIVE_MS = 2500;
@@ -192,7 +198,14 @@ export function createP2PNet(callbacks = {}) {
     return isTouchHint;
   }
 
-  const initialKind = mpParam === "tabs" ? "tabs" : mpParam === "rtc" ? "rtc" : "mesh";
+  const initialKind =
+    mpParam === "tabs"
+      ? "tabs"
+      : mpParam === "rtc"
+      ? "rtc"
+      : mpParam === "mesh"
+      ? "mesh"
+      : "relay";
 
   const net = {
     onlinePref: mpParam !== "off" && mpParam !== "0",
@@ -200,7 +213,7 @@ export function createP2PNet(callbacks = {}) {
     transportKind: initialKind,
     room: roomFromUrl || "MAIN",
     shard: shardFromUrl,
-    status: "Initializing P2P mesh...",
+    status: "Connecting to Privacy Relay (IP Hidden)...",
     joinedAt: performance.now(),
     peers: new Map(), // senderId (u32) -> { id, last, conn, directOpen, rttMs, rttSamples, avgRttMs, directCount, directMap, mobile, bridgedVia, connectedAt }
     seq: 0,
@@ -213,7 +226,12 @@ export function createP2PNet(callbacks = {}) {
 
   const voice = createVoiceEngine(() => emitState());
 
-  const maxRemotes = () => (net.transportKind === "mesh" ? MESH_MAX_REMOTES : LEGACY_MAX_REMOTES);
+  const maxRemotes = () =>
+    net.transportKind === "relay"
+      ? RELAY_MAX_REMOTES
+      : net.transportKind === "mesh"
+      ? MESH_MAX_REMOTES
+      : LEGACY_MAX_REMOTES;
 
   function emitState() {
     if (typeof callbacks.onStateChange === "function") {
@@ -315,13 +333,19 @@ export function createP2PNet(callbacks = {}) {
   }
 
   function sendHello() {
-    sendBuf(header(T_HELLO, LEN[T_HELLO])[0], true);
+    if (!net.transport) return;
+    if (net.transport.kind === "relay") net.transport.sendControl("HELLO");
+    else sendBuf(header(T_HELLO, LEN[T_HELLO])[0], true);
   }
   function sendMeta() {
-    if (net.transport) sendBuf(encodeMeta(), true);
+    if (!net.transport) return;
+    if (net.transport.kind === "relay") net.transport.sendControl("PING");
+    else sendBuf(encodeMeta(), true);
   }
   function sendBye() {
-    if (net.transport) sendBuf(header(T_BYE, LEN[T_BYE])[0], true);
+    if (!net.transport) return;
+    if (net.transport.kind === "relay") net.transport.sendControl("BYE");
+    else sendBuf(header(T_BYE, LEN[T_BYE])[0], true);
   }
 
   function removePeer(id) {
@@ -2340,6 +2364,317 @@ export function createP2PNet(callbacks = {}) {
     return t;
   }
 
+  // ---- Transport 4: Privacy Relay (Zero WebRTC, Zero Peer IP Exposure, SHA-256 Hashed Topics) ----
+  // Routes OpenPGP-encrypted CCCS1 frames through TLS-encrypted public MQTT-over-WSS brokers.
+  // No RTCPeerConnection, STUN, or SDP/ICE candidates are ever created, so chat peers cannot
+  // discover each other's IP addresses. Works in Tor Browser and behind strict corporate NATs.
+  function relayTransport(room) {
+    let closed = false;
+    let suspended = false;
+    let brokerIdx = 0;
+    let ws = null;
+    let ready = false;
+    let topic = "";
+    let connectTimer = null;
+    let retryTimer = null;
+    let backoffMs = 2500;
+    let lastRxAt = 0;
+    let awaitingPong = false;
+    let lastPingAt = 0;
+    let nextPkt = 20;
+    const queuedFrames = [];
+
+    function nextId() {
+      const id = nextPkt++;
+      if (nextPkt > 65000) nextPkt = 20;
+      return id;
+    }
+
+    function publishText(text) {
+      if (closed || suspended || !ready || !ws || ws.readyState !== WebSocket.OPEN || !topic) {
+        if (!closed && typeof text === "string" && text.startsWith("CCCS1|") && queuedFrames.length < 120) {
+          queuedFrames.push(text);
+        }
+        return 0;
+      }
+      try {
+        ws.send(mqttPublishPkt(topic, text));
+        return 1;
+      } catch (_) {
+        return 0;
+      }
+    }
+
+    function sendControl(kind) {
+      publishText(`CCREL1|${kind}|${myId}`);
+    }
+
+    function handleRelayPayload(text) {
+      if (closed || typeof text !== "string") return;
+      if (text.startsWith("CCCS1|")) {
+        handleChunkFrame(text, null);
+        return;
+      }
+      if (!text.startsWith("CCREL1|")) return;
+      const parts = text.split("|");
+      if (parts.length !== 3) return;
+      const kind = parts[1];
+      const peerId = Number(parts[2]) >>> 0;
+      if (!peerId || peerId === myId) return;
+
+      if (kind === "BYE") {
+        if (net.peers.has(peerId)) removePeer(peerId);
+        return;
+      }
+      if (kind !== "HELLO" && kind !== "PING") return;
+
+      const now = performance.now();
+      let peer = net.peers.get(peerId);
+      let isNew = false;
+      if (!peer) {
+        if (net.peers.size >= RELAY_MAX_REMOTES) return;
+        isNew = true;
+        peer = {
+          id: peerId,
+          last: now,
+          conn: null,
+          directOpen: false,
+          relay: true,
+          rttMs: -1,
+          rttSamples: [],
+          avgRttMs: -1,
+          directCount: 0,
+          directMap: new Map(),
+          mobile: false,
+          full: false,
+          bridgedVia: 0,
+          connectedAt: now,
+        };
+        net.peers.set(peerId, peer);
+        setStatus(`Privacy Relay • IP Hidden (${net.peers.size + 1} peers | Room ${room})`);
+        sendControl("HELLO");
+      } else {
+        peer.last = now;
+      }
+      net.stats.recv++;
+      if (isNew && typeof callbacks.onPeerJoin === "function") {
+        callbacks.onPeerJoin(peerId, peer);
+      }
+      emitState();
+    }
+
+    function closeSocket() {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      const cur = ws;
+      ws = null;
+      ready = false;
+      awaitingPong = false;
+      if (cur) {
+        cur.onopen = cur.onmessage = cur.onerror = cur.onclose = null;
+        if (cur.readyState === WebSocket.OPEN) {
+          try {
+            cur.send(new Uint8Array([0xe0, 0x00]));
+          } catch (_) {}
+        }
+        try {
+          cur.close(1000, "close");
+        } catch (_) {}
+      }
+    }
+
+    function scheduleReconnect(rotateBroker) {
+      if (closed || suspended || retryTimer) return;
+      if (rotateBroker) brokerIdx = (brokerIdx + 1) % RELAY_BROKERS.length;
+      const delay = backoffMs;
+      backoffMs = Math.min(30000, Math.round(backoffMs * 1.7));
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, delay);
+    }
+
+    function connect() {
+      if (closed || suspended || ws || !topic) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      const url = RELAY_BROKERS[brokerIdx % RELAY_BROKERS.length];
+      try {
+        const sock = new WebSocket(url, ["mqtt"]);
+        sock.binaryType = "arraybuffer";
+        ws = sock;
+        ready = false;
+        connectTimer = setTimeout(() => {
+          if (ws === sock && sock.readyState === WebSocket.CONNECTING) {
+            closeSocket();
+            scheduleReconnect(true);
+            emitState();
+          }
+        }, 7000);
+
+        sock.onopen = () => {
+          if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+          }
+          if (closed || suspended || ws !== sock) {
+            closeSocket();
+            return;
+          }
+          lastRxAt = performance.now();
+          try {
+            sock.send(mqttConnectPkt("ccr_" + myPeerId.slice(6), 45));
+          } catch (_) {}
+        };
+
+        sock.onmessage = (e) => {
+          if (ws !== sock || closed || !(e.data instanceof ArrayBuffer)) return;
+          lastRxAt = performance.now();
+          for (const pkt of mqttDecodePackets(e.data)) {
+            if (pkt.type === 2) {
+              ready = true;
+              backoffMs = 2500;
+              try {
+                sock.send(mqttSubscribePkt(nextId(), topic));
+              } catch (_) {}
+              setStatus(
+                net.peers.size > 0
+                  ? `Privacy Relay • IP Hidden (${net.peers.size + 1} peers | Room ${room})`
+                  : `Privacy Relay • IP Hidden (Room ${room})`
+              );
+              sendControl("HELLO");
+              // Flush any queued encrypted frames
+              while (queuedFrames.length > 0 && ready) {
+                publishText(queuedFrames.shift());
+              }
+              emitState();
+            } else if (pkt.type === 13) {
+              awaitingPong = false;
+            } else if (pkt.type === 3 && pkt.topic === topic && pkt.text) {
+              handleRelayPayload(pkt.text);
+            }
+          }
+        };
+
+        const onDown = () => {
+          if (ws !== sock) return;
+          closeSocket();
+          if (!closed && !suspended) {
+            setStatus("Reconnecting Privacy Relay (IP Hidden)...");
+            scheduleReconnect(true);
+          }
+          emitState();
+        };
+        sock.onerror = onDown;
+        sock.onclose = onDown;
+      } catch (_) {
+        closeSocket();
+        scheduleReconnect(true);
+      }
+    }
+
+    void hashRoomTopic(room).then((hashed) => {
+      if (closed) return;
+      topic = hashed;
+      connect();
+    });
+
+    const pingTimer = setInterval(() => {
+      if (closed || suspended) return;
+      const now = performance.now();
+      if (ready && ws && ws.readyState === WebSocket.OPEN) {
+        if (awaitingPong && now - lastPingAt > 9000) {
+          closeSocket();
+          scheduleReconnect(true);
+          return;
+        }
+        if (!awaitingPong && now - lastRxAt >= 20000) {
+          try {
+            ws.send(new Uint8Array([0xc0, 0x00]));
+            awaitingPong = true;
+            lastPingAt = now;
+          } catch (_) {}
+        }
+      }
+    }, 5000);
+
+    return {
+      kind: "relay",
+      isHost: false,
+      get trackersUp() {
+        return ready ? 1 : 0;
+      },
+      get signalTarget() {
+        return 1;
+      },
+      sendControl,
+      send(buf) {
+        if (typeof buf !== "string") return 0;
+        return publishText(buf);
+      },
+      sendToPeer(_targetId, buf) {
+        if (typeof buf !== "string") return 0;
+        return publishText(buf);
+      },
+      suspendSignaling() {
+        suspended = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        closeSocket();
+        emitState();
+      },
+      resumeSignaling() {
+        if (closed) return;
+        suspended = false;
+        if (!ws && topic) connect();
+        emitState();
+      },
+      resetForNetworkChange() {
+        if (closed) return;
+        closeSocket();
+        backoffMs = 1200;
+        scheduleReconnect(false);
+      },
+      debugMetrics() {
+        return {
+          openWebSockets: ws ? 1 : 0,
+          pendingOffers: 0,
+          signalingSuspended: suspended,
+          cellularSafe: true,
+          signalTarget: 1,
+          stunServer: "None (IP Hidden)",
+          knownPeers: net.peers.size + 1,
+          knownShards: [{ shard: 0, count: net.peers.size + 1 }],
+          shardSwitches: 0,
+          topicHash: topic,
+          relays: RELAY_BROKERS.map((url, idx) => ({
+            url,
+            isMqtt: true,
+            ready: ready && idx === brokerIdx % RELAY_BROKERS.length,
+            connected: !!ws && idx === brokerIdx % RELAY_BROKERS.length,
+          })),
+        };
+      },
+      close() {
+        closed = true;
+        suspended = true;
+        clearInterval(pingTimer);
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        sendControl("BYE");
+        closeSocket();
+      },
+      connCount() {
+        return ready ? 1 : 0;
+      },
+    };
+  }
+
   // ---- Session lifecycle ----
   let hiddenSuspendTimer = null;
   let suspendedByPagehide = false;
@@ -2368,6 +2703,18 @@ export function createP2PNet(callbacks = {}) {
     setStatus("Offline");
   }
 
+  function joinRelay(room) {
+    leave();
+    const r = String(room || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12) || "MAIN";
+    net.transportKind = "relay";
+    net.room = r;
+    net.shard = 0;
+    net.joinedAt = performance.now();
+    net.transport = relayTransport(r);
+    setStatus(`Connecting Privacy Relay (IP Hidden | Room ${r})...`);
+    emitState();
+  }
+
   function joinMesh(room, startShard = 0) {
     leave();
     const initShard = typeof startShard === "number" && Number.isInteger(startShard) ? Math.max(0, Math.min(MAX_SHARDS - 1, startShard)) : 0;
@@ -2376,7 +2723,7 @@ export function createP2PNet(callbacks = {}) {
     net.shard = initShard;
     net.joinedAt = performance.now();
     net.transport = meshTransport(net.room, initShard);
-    setStatus(`Connecting to Room ${net.room} (Shard ${initShard + 1})...`);
+    setStatus(`Connecting Direct WebRTC Mesh (Room ${net.room} #${initShard + 1})...`);
     emitState();
   }
 
@@ -2479,12 +2826,14 @@ export function createP2PNet(callbacks = {}) {
   // ---- Keepalive + Peer timeout + Network/Visibility listeners ----
   const keepaliveTimer = setInterval(() => {
     const now = performance.now();
-    if (net.transport && now - net.lastSendAt > KEEPALIVE_MS - 100) {
+    const kaInterval = net.transportKind === "relay" ? 5000 : KEEPALIVE_MS;
+    const timeoutMs = net.transportKind === "relay" ? 18000 : PEER_TIMEOUT_MS;
+    if (net.transport && now - net.lastSendAt > kaInterval - 100) {
       sendMeta();
       net.lastSendAt = now;
     }
     for (const [id, p] of [...net.peers]) {
-      if (now - p.last > PEER_TIMEOUT_MS) removePeer(id);
+      if (now - p.last > timeoutMs) removePeer(id);
     }
   }, KEEPALIVE_MS);
 
@@ -2525,7 +2874,8 @@ export function createP2PNet(callbacks = {}) {
       if (suspendedByPagehide && net.onlinePref && !net.transport) {
         suspendedByPagehide = false;
         if (net.transportKind === "tabs") joinTabs(net.room);
-        else if (net.transportKind !== "rtc") joinMesh(net.room);
+        else if (net.transportKind === "mesh") joinMesh(net.room);
+        else if (net.transportKind !== "rtc") joinRelay(net.room);
       } else if (net.transport && net.transport.resumeSignaling) {
         net.transport.resumeSignaling("visible");
       }
@@ -2626,12 +2976,14 @@ export function createP2PNet(callbacks = {}) {
             shardSwitches: 0,
             relays: [],
           };
+    const activeKind = net.transport ? net.transport.kind : net.transportKind;
     return {
       myId,
       myPeerId,
       room: net.room,
       shard: net.shard,
-      transportKind: net.transport ? net.transport.kind : net.transportKind,
+      transportKind: activeKind,
+      ipHidden: activeKind === "relay" || activeKind === "tabs",
       connected: !!net.transport,
       status: net.status,
       avgRttMs: computeOwnAvgRtt(),
@@ -2642,6 +2994,7 @@ export function createP2PNet(callbacks = {}) {
       peers: [...net.peers.values()].map((p) => ({
         id: p.id,
         directOpen: p.directOpen,
+        relay: !!p.relay,
         rttMs: p.rttMs,
         bridgedVia: p.bridgedVia,
         mobile: p.mobile,
@@ -2659,7 +3012,8 @@ export function createP2PNet(callbacks = {}) {
     }
     if (mpParam === "tabs") joinTabs(net.room);
     else if (mpParam === "rtc") setStatus("Manual WebRTC mode — create or paste an invite code");
-    else joinMesh(net.room, shardFromUrl);
+    else if (mpParam === "mesh") joinMesh(net.room, shardFromUrl);
+    else joinRelay(net.room);
   }
 
   function destroy() {
@@ -2684,6 +3038,7 @@ export function createP2PNet(callbacks = {}) {
     start,
     destroy,
     leave,
+    joinRelay,
     joinMesh,
     joinTabs,
     rtcCreateInvite,
