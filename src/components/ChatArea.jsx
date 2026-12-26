@@ -90,7 +90,7 @@ export default function ChatArea({
   const [replyTo, setReplyTo] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [unlockedUrls, setUnlockedUrls] = useState(() => new Set());
-  const feedEndRef = useRef(null);
+  const feedRef = useRef(null);
   const fileInputRef = useRef(null);
   const inputRef = useRef(null);
 
@@ -105,8 +105,16 @@ export default function ChatArea({
       )
     : messages;
 
+  const scrollFeedToBottom = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  };
+
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    // Use direct container scrollTop (never scrollIntoView) so ancestor flex containers never shift
+    const raf = requestAnimationFrame(scrollFeedToBottom);
+    return () => cancelAnimationFrame(raf);
   }, [messages.length, activeChannel?.id, activeDmPeer?.fingerprint]);
 
   useEffect(() => {
@@ -262,7 +270,7 @@ export default function ChatArea({
 
       {/* Chat Column + Composer */}
       <div className="cc-chat-column">
-        <div className="cc-feed cc-scroll-chat" role="log" aria-live="polite">
+        <div ref={feedRef} className="cc-feed cc-scroll-chat" role="log" aria-live="polite">
           {/* Welcome Hero */}
           <div className="cc-welcome-hero">
             <div className="cc-welcome-icon">
@@ -482,7 +490,17 @@ export default function ChatArea({
 
                   return (
                     <div className="cc-gif-card">
-                      <img src={gifSrc} alt={msg.gif.title || "GIF"} />
+                      <img
+                        src={gifSrc}
+                        alt={msg.gif.title || "GIF"}
+                        onLoad={() => {
+                          const el = feedRef.current;
+                          if (!el) return;
+                          if (el.scrollHeight - el.scrollTop - el.clientHeight < 360) {
+                            el.scrollTop = el.scrollHeight;
+                          }
+                        }}
+                      />
                       <div className="cc-gif-overlay-bar">
                         <button
                           type="button"
@@ -527,7 +545,6 @@ export default function ChatArea({
               </article>
             );
           })}
-          <div ref={feedEndRef} />
         </div>
 
         {/* Bottom Composer */}
@@ -582,10 +599,10 @@ export default function ChatArea({
               disabled={!canSend}
               placeholder={
                 !canSend
-                  ? "Select a peer to send an encrypted Direct Message"
+                  ? "Select a peer to message..."
                   : mode === "dm"
-                  ? `Message @${activeDmPeer.username} (1-to-1 PGP Encrypted)`
-                  : `Message #${activeChannel?.name || "general"} (PGP Encrypted)`
+                  ? `Message @${activeDmPeer.username}`
+                  : `Message #${activeChannel?.name || "general"}`
               }
               value={draft}
               onChange={(e) => {

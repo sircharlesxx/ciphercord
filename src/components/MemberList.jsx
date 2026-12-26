@@ -1,4 +1,4 @@
-import { ShieldCheck, KeyRound, Crown, Waypoints } from "lucide-react";
+import { ShieldCheck, KeyRound, Crown, Waypoints, X } from "lucide-react";
 import { getInitials } from "../utils/storage.js";
 import { shortKeyId } from "../crypto/pgp.js";
 
@@ -12,12 +12,32 @@ export default function MemberList({
   anchorId,
   myNetId,
   onSelectUser,
+  onClose,
 }) {
   if (!visible && !mobileOpen) return null;
 
   return (
-    <aside className={`cc-members cc-scroll${mobileOpen ? " mobile-open" : ""}`} aria-label="Room Members">
-      <div className="cc-member-group-title">Online — {1 + onlinePeers.length}</div>
+    <>
+      {mobileOpen ? (
+        <div
+          className="cc-members-backdrop"
+          aria-hidden="true"
+          onClick={() => onClose?.()}
+        />
+      ) : null}
+      <aside className={`cc-members cc-scroll${mobileOpen ? " mobile-open" : ""}`} aria-label="Room Members">
+        <div className="cc-members-mobile-head">
+          <span>Members</span>
+          <button
+            type="button"
+            className="cc-toolbar-btn"
+            aria-label="Close member list"
+            onClick={() => onClose?.()}
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="cc-member-group-title">Online — {1 + onlinePeers.length}</div>
 
       {/* Self */}
       <button type="button" className="cc-member-row" onClick={() => onSelectUser(selfMember)}>
@@ -105,6 +125,7 @@ export default function MemberList({
           ))}
         </>
       ) : null}
-    </aside>
+      </aside>
+    </>
   );
 }

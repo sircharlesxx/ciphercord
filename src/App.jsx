@@ -136,7 +136,7 @@ export default function App() {
   const [activeDmFp, setActiveDmFp] = useState(null);
 
   // Messages keyed by `${roomCode}:${channelId}` or `dm:${peerFingerprint}`
-  const [messagesByKey, setMessagesByKey] = useState(() => ({}));
+  const [messagesByKey, setMessagesByKey] = useState(() => readScoped("messages", {}));
   const [unreadChannels, setUnreadChannels] = useState({});
   const [unreadDms, setUnreadDms] = useState({});
 
@@ -154,8 +154,10 @@ export default function App() {
   const [favoriteGifs, setFavoriteGifs] = useState(() => loadJson("fav_gifs", []));
   const [gifApiConfig, setGifApiConfig] = useState(() => loadJson("gif_api", { provider: "klipy", apiKey: "" }));
 
-  // UI controls & modals
-  const [showMembers, setShowMembers] = useState(true);
+  // UI controls & modals (member list starts closed on mobile so chat is immediately usable)
+  const [showMembers, setShowMembers] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth > 960 : true
+  );
   const [showChatWithStage, setShowChatWithStage] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -246,6 +248,21 @@ export default function App() {
     if (identity) writeScoped("identity", identity);
   }, [identity, writeScoped]);
   useEffect(() => writeScoped("contacts", contacts), [contacts, writeScoped]);
+  useEffect(() => {
+    const compact = {};
+    for (const [k, list] of Object.entries(messagesByKey)) {
+      if (!Array.isArray(list) || list.length === 0) continue;
+      compact[k] = list
+        .filter((m) => m && !m.system)
+        .slice(-80)
+        .map((m) => ({
+          ...m,
+          // Keep URL GIFs, skip oversized inline data URLs from localStorage quota
+          gif: m.gif && m.gif.isDataUrl && (m.gif.url || "").length > 40000 ? null : m.gif,
+        }));
+    }
+    writeScoped("messages", compact);
+  }, [messagesByKey, writeScoped]);
   useEffect(() => saveJson("servers", servers), [servers]);
   useEffect(() => saveJson("fav_gifs", favoriteGifs), [favoriteGifs]);
   useEffect(() => saveJson("gif_api", gifApiConfig), [gifApiConfig]);
@@ -439,17 +456,18 @@ export default function App() {
 
           if (isNewForSession) {
             void announceIdentity(fromNetId);
-            const curSrv = serversRef.current.find((s) => s.id === activeRef.current.activeServerId);
-            const sysKey = `${curSrv?.roomCode || "MAIN"}:${activeRef.current.activeChannelId || "general"}`;
-            appendMessage(sysKey, {
-              id: `sys_${fromNetId}_${Date.now()}`,
-              system: true,
-              text: `${obj.username} connected over P2P & exchanged OpenPGP key (${shortKeyId(parsed.fingerprint)})`,
-              timestamp: Date.now(),
-            });
           }
         } catch (err) {
           console.warn("Rejected invalid PGP identity:", err);
+        }
+        return;
+      }
+
+      // 1b. Identity repair request when a peer received a message before our key arrived
+      if (obj.kind === "cc_id_req") {
+        if (fromMailbox) return;
+        if (!obj.targetFp || (myIdObj && String(obj.targetFp).toUpperCase() === myIdObj.fingerprint)) {
+          void announceIdentity(fromNetId || null);
         }
         return;
       }
@@ -494,6 +512,17 @@ export default function App() {
 
         const senderContact = isSelfSent ? null : contactsRef.current[senderFp];
         const verifyPubKey = isSelfSent ? myIdObj.publicKeyArmored : senderContact?.publicKeyArmored || null;
+
+        // If we received a live message from a peer whose PGP public key we don't have yet,
+        // immediately request their identity & share ours so future messages are mutually verified & encrypted.
+        if (!fromMailbox && !isSelfSent && senderFp && !senderContact?.publicKeyArmored && netRef.current) {
+          if (fromNetId) {
+            netRef.current.sendJsonToPeer(fromNetId, { kind: "cc_id_req", targetFp: senderFp });
+          } else {
+            netRef.current.broadcastJson({ kind: "cc_id_req", targetFp: senderFp });
+          }
+          void announceIdentity(fromNetId || null);
+        }
 
         try {
           const { payload, verified } = await decryptAndVerifyPayload({
@@ -587,7 +616,10 @@ export default function App() {
             }
           }
         } catch (_) {
-          // Silently ignore room mailbox messages encrypted before we joined / for other peers
+          // If a live channel message couldn't be decrypted, the sender likely missed our PGP key — re-announce it!
+          if (!fromMailbox && obj.kind === "cc_chan_msg" && fromNetId) {
+            void announceIdentity(fromNetId);
+          }
         }
       }
     },
@@ -643,6 +675,18 @@ export default function App() {
       mailboxRef.current = null;
     };
   }, [handleIncomingP2P]);
+
+  // Re-announce identity & sync history when mobile/desktop tab wakes from background
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        void announceIdentity();
+        mailboxRef.current?.syncNow();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [announceIdentity]);
 
   // Keep Nostr mailbox subscriptions synced with our PGP fingerprint + active room code
   const activeRoomCode = activeServer?.roomCode || "MAIN";
@@ -1344,7 +1388,13 @@ export default function App() {
           transportKind={netState.transportKind}
           anchorId={netState.anchorId}
           myNetId={netState.myId}
-          onSelectUser={(u) => setPopoutUser(u)}
+          onClose={() => setShowMembers(false)}
+          onSelectUser={(u) => {
+            if (typeof window !== "undefined" && window.innerWidth <= 960) {
+              setShowMembers(false);
+            }
+            setPopoutUser(u);
+          }}
         />
       </div>
 
