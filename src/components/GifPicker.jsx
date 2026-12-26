@@ -27,7 +27,7 @@ export default function GifPicker({
   const [isOpen, setIsOpen] = useState(false);
 
   const activeCfg = resolveActiveGifConfig(gifApiConfig);
-  const hasLiveApi = !!activeCfg.apiKey;
+  const hasLiveApi = !!activeCfg.hasKey;
   const activeCatObj = GIF_CATEGORIES.find((c) => c.id === category) || GIF_CATEGORIES[0];
   const effectiveQuery = query.trim() || activeCatObj.query || "";
   const wantsRemote = hasLiveApi && category !== "favorites" && category !== "builtin";
@@ -62,6 +62,7 @@ export default function GifPicker({
           query: effectiveQuery,
           provider: activeCfg.provider,
           apiKey: activeCfg.apiKey,
+          useSiteDefault: activeCfg.isSiteDefault,
           cursor: "",
           limit: 24,
           signal: controller.signal,
@@ -81,7 +82,7 @@ export default function GifPicker({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, wantsRemote, effectiveQuery, activeCfg.provider, activeCfg.apiKey, query]);
+  }, [isOpen, wantsRemote, effectiveQuery, activeCfg.provider, activeCfg.apiKey, activeCfg.isSiteDefault, query]);
 
   const handleLoadMore = useCallback(async () => {
     if (!nextCursor || loadingMore || !hasLiveApi) return;
@@ -91,6 +92,7 @@ export default function GifPicker({
         query: effectiveQuery,
         provider: activeCfg.provider,
         apiKey: activeCfg.apiKey,
+        useSiteDefault: activeCfg.isSiteDefault,
         cursor: nextCursor,
         limit: 24,
       });
@@ -104,7 +106,7 @@ export default function GifPicker({
     } finally {
       setLoadingMore(false);
     }
-  }, [nextCursor, loadingMore, hasLiveApi, effectiveQuery, activeCfg.provider, activeCfg.apiKey]);
+  }, [nextCursor, loadingMore, hasLiveApi, effectiveQuery, activeCfg.provider, activeCfg.apiKey, activeCfg.isSiteDefault]);
 
   const favMap = new Map((favoriteGifs || []).map((g) => [g.url, g]));
 

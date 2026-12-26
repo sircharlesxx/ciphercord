@@ -17,34 +17,107 @@ function gifAsset(id) {
   return inlineGifModules[`../assets/gifs/${id}.gif`] || `/gifs/${id}.gif`;
 }
 
-export function decodeKeyBlob(blob) {
-  if (!blob || !Array.isArray(blob.m) || !Array.isArray(blob.p) || blob.m.length === 0 || blob.p.length === 0) {
-    return "";
-  }
-  const bytes = new Uint8Array(blob.p.length);
-  for (let i = 0; i < blob.p.length; i++) {
-    bytes[i] = (blob.p[i] ^ blob.m[i % blob.m.length]) & 0xff;
-  }
-  return new TextDecoder().decode(bytes).trim();
+function b64uToBytes(str) {
+  if (!str || typeof str !== "string") return new Uint8Array(0);
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4));
+  const std = str.replace(/-/g, "+").replace(/_/g, "/") + pad;
+  const bin = atob(std);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
-export const SITE_DEFAULT_GIF_CONFIG = (() => {
-  const klipyKey = typeof __CC_KLIPY_BLOB__ !== "undefined" ? decodeKeyBlob(__CC_KLIPY_BLOB__) : "";
-  const giphyKey = typeof __CC_GIPHY_BLOB__ !== "undefined" ? decodeKeyBlob(__CC_GIPHY_BLOB__) : "";
-  if (klipyKey) return { provider: "klipy", apiKey: klipyKey, isSiteDefault: true };
-  if (giphyKey) return { provider: "giphy", apiKey: giphyKey, isSiteDefault: true };
-  return { provider: "klipy", apiKey: "", isSiteDefault: false };
-})();
+async function digestParts(...parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    buf.set(p, off);
+    off += p.length;
+  }
+  const res = await crypto.subtle.digest("SHA-256", buf);
+  return new Uint8Array(res);
+}
+
+export async function unpackVector(vec, tag) {
+  if (!Array.isArray(vec) || vec.length !== 2 || !vec[0] || !vec[1]) return "";
+  try {
+    const salt = b64uToBytes(vec[0]);
+    const shuffled = b64uToBytes(vec[1]);
+    const n = shuffled.length;
+    if (salt.length !== 16 || n === 0) return "";
+    const tagBytes = new TextEncoder().encode(tag);
+
+    const b0 = await digestParts(salt, tagBytes, new Uint8Array([0]));
+    const b1 = await digestParts(b0, salt, new Uint8Array([1]));
+    const b2 = await digestParts(b1, salt, new Uint8Array([2]));
+    const b3 = await digestParts(b2, salt, new Uint8Array([3]));
+
+    const stream = new Uint8Array(96);
+    stream.set(b0, 0);
+    stream.set(b1, 32);
+    stream.set(b2, 64);
+
+    const perm = Array.from({ length: n }, (_, i) => i);
+    for (let i = n - 1; i > 0; i--) {
+      const j = (b3[i % 32] ^ b2[(i * 7) % 32]) % (i + 1);
+      const tmp = perm[i];
+      perm[i] = perm[j];
+      perm[j] = tmp;
+    }
+
+    const unshuffled = new Uint8Array(n);
+    for (let pos = 0; pos < n; pos++) {
+      unshuffled[perm[pos]] = shuffled[pos];
+    }
+
+    const plain = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      plain[i] = (unshuffled[i] ^ stream[i % stream.length] ^ ((i * 31 + 17) & 0xff)) & 0xff;
+    }
+    return new TextDecoder().decode(plain).trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+const _hasR0 = typeof __CC_R0__ !== "undefined" && Array.isArray(__CC_R0__) && __CC_R0__.length === 2;
+const _hasR1 = typeof __CC_R1__ !== "undefined" && Array.isArray(__CC_R1__) && __CC_R1__.length === 2;
+const _slotCache = { klipy: null, giphy: null };
+
+async function resolveSiteToken(provider) {
+  if (provider === "giphy") {
+    if (_slotCache.giphy !== null) return _slotCache.giphy;
+    _slotCache.giphy = _hasR1 ? await unpackVector(__CC_R1__, "cc.layout.v2:b") : "";
+    return _slotCache.giphy;
+  }
+  if (_slotCache.klipy !== null) return _slotCache.klipy;
+  _slotCache.klipy = _hasR0 ? await unpackVector(__CC_R0__, "cc.layout.v2:a") : "";
+  return _slotCache.klipy;
+}
+
+export const SITE_DEFAULT_GIF_CONFIG = {
+  provider: _hasR0 ? "klipy" : _hasR1 ? "giphy" : "klipy",
+  hasKey: _hasR0 || _hasR1,
+  isSiteDefault: _hasR0 || _hasR1,
+};
 
 export function resolveActiveGifConfig(userConfig) {
   if (userConfig?.apiKey && userConfig.apiKey.trim()) {
     return {
       provider: userConfig.provider === "giphy" ? "giphy" : "klipy",
       apiKey: userConfig.apiKey.trim(),
+      hasKey: true,
       isSiteDefault: false,
     };
   }
-  return SITE_DEFAULT_GIF_CONFIG;
+  return {
+    provider: SITE_DEFAULT_GIF_CONFIG.provider,
+    apiKey: "",
+    hasKey: SITE_DEFAULT_GIF_CONFIG.hasKey,
+    isSiteDefault: SITE_DEFAULT_GIF_CONFIG.isSiteDefault,
+  };
 }
 
 export const GIF_CATEGORIES = [
@@ -130,8 +203,19 @@ export function parseGiphyResponse(data, currentOffset = 0, limit = 24) {
   return { items, nextCursor };
 }
 
-export async function fetchLiveGifs({ query = "", provider = "klipy", apiKey = "", cursor = "", limit = 24, signal }) {
-  const key = String(apiKey || "").trim();
+export async function fetchLiveGifs({
+  query = "",
+  provider = "klipy",
+  apiKey = "",
+  useSiteDefault = false,
+  cursor = "",
+  limit = 24,
+  signal,
+}) {
+  let key = String(apiKey || "").trim();
+  if (!key && useSiteDefault) {
+    key = await resolveSiteToken(provider);
+  }
   if (!key) return { items: [], nextCursor: "" };
   const q = String(query || "").trim();
 

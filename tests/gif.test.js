@@ -1,14 +1,44 @@
+import crypto from "node:crypto";
 import { describe, it, expect } from "vitest";
-import { parseKlipyResponse, parseGiphyResponse, decodeKeyBlob } from "../src/data/gifCatalog.js";
+import { parseKlipyResponse, parseGiphyResponse, unpackVector } from "../src/data/gifCatalog.js";
+
+function sha256Concat(...parts) {
+  const h = crypto.createHash("sha256");
+  for (const p of parts) h.update(p);
+  return h.digest();
+}
+
+function packTestVector(raw, tag) {
+  const plain = Buffer.from(raw, "utf8");
+  const salt = crypto.randomBytes(16);
+  const tagBytes = Buffer.from(tag, "utf8");
+  const b0 = sha256Concat(salt, tagBytes, Buffer.from([0]));
+  const b1 = sha256Concat(b0, salt, Buffer.from([1]));
+  const b2 = sha256Concat(b1, salt, Buffer.from([2]));
+  const b3 = sha256Concat(b2, salt, Buffer.from([3]));
+  const stream = Buffer.concat([b0, b1, b2]);
+  const n = plain.length;
+  const masked = new Uint8Array(n);
+  for (let i = 0; i < n; i++) masked[i] = (plain[i] ^ stream[i % stream.length] ^ ((i * 31 + 17) & 0xff)) & 0xff;
+  const perm = Array.from({ length: n }, (_, i) => i);
+  for (let i = n - 1; i > 0; i--) {
+    const j = (b3[i % 32] ^ b2[(i * 7) % 32]) % (i + 1);
+    [perm[i], perm[j]] = [perm[j], perm[i]];
+  }
+  const shuffled = new Uint8Array(n);
+  for (let pos = 0; pos < n; pos++) shuffled[pos] = masked[perm[pos]];
+  return [salt.toString("base64url"), Buffer.from(shuffled).toString("base64url")];
+}
 
 describe("KLIPY & GIPHY Live GIF Parsers", () => {
-  it("decodes XOR-masked build-time API key blobs cleanly and ignores invalid blobs", () => {
-    const sampleKey = "test_klipy_key_12345";
-    const mask = [0x4a, 0x91, 0x2f, 0xe3, 0x77, 0x18];
-    const encoded = Array.from(new TextEncoder().encode(sampleKey), (b, i) => b ^ mask[i % mask.length]);
-    expect(decodeKeyBlob({ m: mask, p: encoded })).toBe(sampleKey);
-    expect(decodeKeyBlob(null)).toBe("");
-    expect(decodeKeyBlob({ m: [], p: [] })).toBe("");
+  it("unpacks multi-round SHA-256 + shuffled byte vectors cleanly and rejects tampered/empty inputs", async () => {
+    const sampleKey = "sample_64_char_api_token_abcdefghijklmnopqrstuvwxyz0123456789XYZ";
+    const vec = packTestVector(sampleKey, "cc.layout.v2:a");
+    expect(vec[1]).not.toContain("sample");
+    expect(await unpackVector(vec, "cc.layout.v2:a")).toBe(sampleKey);
+    expect(await unpackVector(vec, "wrong.tag")).not.toBe(sampleKey);
+    expect(await unpackVector(null, "cc.layout.v2:a")).toBe("");
+    expect(await unpackVector(["bad", ""], "cc.layout.v2:a")).toBe("");
   });
 
   it("parses KLIPY v2 response with tinygif preview, full gif url, and next cursor", () => {

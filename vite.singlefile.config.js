@@ -8,8 +8,8 @@ export default defineConfig({
   base: "./",
   plugins: [react(), viteSingleFile()],
   define: {
-    __CC_KLIPY_BLOB__: "null",
-    __CC_GIPHY_BLOB__: "null",
+    __CC_R0__: "null",
+    __CC_R1__: "null",
   },
   build: {
     outDir: "dist-singlefile",

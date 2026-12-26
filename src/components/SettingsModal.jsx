@@ -308,7 +308,7 @@ export default function SettingsModal({
 
       {tab === "gifs" ? (
         <form onSubmit={handleSaveGif} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {SITE_DEFAULT_GIF_CONFIG.apiKey ? (
+          {SITE_DEFAULT_GIF_CONFIG.hasKey ? (
             <div className="cc-alert ok">
               <strong>Live {SITE_DEFAULT_GIF_CONFIG.provider === "giphy" ? "GIPHY" : "KLIPY"} GIFs are active site-wide!</strong>{" "}
               You can browse Trending &amp; Search GIFs immediately, or override with your own personal key below.
