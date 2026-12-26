@@ -17,9 +17,20 @@ function gifAsset(id) {
   return inlineGifModules[`../assets/gifs/${id}.gif`] || `/gifs/${id}.gif`;
 }
 
+export function decodeKeyBlob(blob) {
+  if (!blob || !Array.isArray(blob.m) || !Array.isArray(blob.p) || blob.m.length === 0 || blob.p.length === 0) {
+    return "";
+  }
+  const bytes = new Uint8Array(blob.p.length);
+  for (let i = 0; i < blob.p.length; i++) {
+    bytes[i] = (blob.p[i] ^ blob.m[i % blob.m.length]) & 0xff;
+  }
+  return new TextDecoder().decode(bytes).trim();
+}
+
 export const SITE_DEFAULT_GIF_CONFIG = (() => {
-  const klipyKey = (import.meta.env?.VITE_KLIPY_API_KEY || "").trim();
-  const giphyKey = (import.meta.env?.VITE_GIPHY_API_KEY || "").trim();
+  const klipyKey = typeof __CC_KLIPY_BLOB__ !== "undefined" ? decodeKeyBlob(__CC_KLIPY_BLOB__) : "";
+  const giphyKey = typeof __CC_GIPHY_BLOB__ !== "undefined" ? decodeKeyBlob(__CC_GIPHY_BLOB__) : "";
   if (klipyKey) return { provider: "klipy", apiKey: klipyKey, isSiteDefault: true };
   if (giphyKey) return { provider: "giphy", apiKey: giphyKey, isSiteDefault: true };
   return { provider: "klipy", apiKey: "", isSiteDefault: false };

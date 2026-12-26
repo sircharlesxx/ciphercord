@@ -35,8 +35,8 @@ jobs:
 
       - name: Build static bundle
         env:
-          VITE_KLIPY_API_KEY: ${{ secrets.VITE_KLIPY_API_KEY }}
-          VITE_GIPHY_API_KEY: ${{ secrets.VITE_GIPHY_API_KEY }}
+          KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
+          GIPHY_API_KEY: ${{ secrets.GIPHY_API_KEY }}
         run: npm run build
 
       - name: Upload Pages artifact

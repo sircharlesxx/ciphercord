@@ -1,7 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { parseKlipyResponse, parseGiphyResponse } from "../src/data/gifCatalog.js";
+import { parseKlipyResponse, parseGiphyResponse, decodeKeyBlob } from "../src/data/gifCatalog.js";
 
 describe("KLIPY & GIPHY Live GIF Parsers", () => {
+  it("decodes XOR-masked build-time API key blobs cleanly and ignores invalid blobs", () => {
+    const sampleKey = "test_klipy_key_12345";
+    const mask = [0x4a, 0x91, 0x2f, 0xe3, 0x77, 0x18];
+    const encoded = Array.from(new TextEncoder().encode(sampleKey), (b, i) => b ^ mask[i % mask.length]);
+    expect(decodeKeyBlob({ m: mask, p: encoded })).toBe(sampleKey);
+    expect(decodeKeyBlob(null)).toBe("");
+    expect(decodeKeyBlob({ m: [], p: [] })).toBe("");
+  });
+
   it("parses KLIPY v2 response with tinygif preview, full gif url, and next cursor", () => {
     const sample = {
       next: "cursor_abc123",
