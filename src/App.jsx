@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { createP2PNet } from "./net/p2pMesh.js";
+import { createNostrMailbox } from "./net/nostrMailbox.js";
 import {
   generatePgpIdentity,
   importPgpKeypair,
@@ -202,7 +203,21 @@ export default function App() {
     },
   });
 
+  const [mailboxState, setMailboxState] = useState({
+    enabled: true,
+    relaysUp: 0,
+    relaysTotal: 4,
+    synced: false,
+    fetchedCount: 0,
+    publishedCount: 0,
+    relays: [],
+    dmMailboxShort: "",
+    roomMailboxShort: "",
+  });
+
   const netRef = useRef(null);
+  const mailboxRef = useRef(null);
+  const publishedIdRoomsRef = useRef(new Set());
   const returnToRelayOnLeaveRef = useRef(false);
   const identityRef = useRef(identity);
   const profileRef = useRef(profile);
@@ -289,17 +304,20 @@ export default function App() {
     setMessagesByKey((prev) => {
       const list = prev[convKey] || [];
       if (list.some((m) => m.id === msg.id)) return prev;
-      return { ...prev, [convKey]: [...list.slice(-249), msg] };
+      const merged = [...list, msg];
+      merged.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      return { ...prev, [convKey]: merged.slice(-250) };
     });
   }, []);
 
-  // Broadcast signed PGP Identity handshake to peer(s)
-  const announceIdentity = useCallback(async (targetNetId = null) => {
+  // Broadcast signed PGP Identity handshake to peer(s) and mirror once per room to the Nostr room mailbox
+  const announceIdentity = useCallback(async (targetNetId = null, forcePublishMailbox = false) => {
     const id = identityRef.current;
     const prof = profileRef.current;
     const net = netRef.current;
     if (!id || !net) return;
     const srv = serversRef.current.find((s) => s.id === activeRef.current.activeServerId) || serversRef.current[0];
+    const roomCode = srv?.roomCode || "MAIN";
     const ts = Date.now();
     const challengeText = `CIPHERCORD-ID|${id.fingerprint}|${prof.username}|${ts}`;
     try {
@@ -318,25 +336,38 @@ export default function App() {
         fingerprint: id.fingerprint,
         voiceChannelId: voiceSnap.voiceChannelId,
         sharingScreen: !!voiceSnap.screenOn,
-        roomCode: srv?.roomCode || "MAIN",
+        roomCode,
         channels: (srv?.channels || []).filter((c) => c.type === "text").map((c) => ({ id: c.id, name: c.name, topic: c.topic })),
         ts,
         proofSig,
       };
       if (targetNetId) net.sendJsonToPeer(targetNetId, pkt);
       else net.broadcastJson(pkt);
+
+      // Publish our signed PGP public key card once per room to the Nostr room mailbox
+      // so offline/returning peers can verify our signature and send us offline DMs.
+      const idPublishKey = `${roomCode}:${id.fingerprint}:${prof.username}`;
+      if (
+        !targetNetId &&
+        mailboxRef.current &&
+        (forcePublishMailbox || !publishedIdRoomsRef.current.has(idPublishKey))
+      ) {
+        publishedIdRoomsRef.current.add(idPublishKey);
+        const dirPkt = { ...pkt, voiceChannelId: null, sharingScreen: false };
+        void mailboxRef.current.publishToMailbox({ scope: "room", id: roomCode, packet: dirPkt });
+      }
     } catch (e) {
       console.warn("Identity announce failed:", e);
     }
   }, []);
 
-  // Handle incoming P2P chunked messages
+  // Handle incoming P2P chunked messages (live OR replayed asynchronously from Nostr encrypted mailbox)
   const handleIncomingP2P = useCallback(
-    async (obj, fromNetId, bridged) => {
+    async (obj, fromNetId, bridged, fromMailbox = false) => {
       const myIdObj = identityRef.current;
       if (!obj || typeof obj !== "object") return;
 
-      // 1. Signed PGP Identity Handshake
+      // 1. Signed PGP Identity Handshake (live peer OR Nostr room directory card)
       if (obj.kind === "cc_identity") {
         if (!obj.publicKeyArmored || !obj.fingerprint || !obj.proofSig) return;
         try {
@@ -351,12 +382,17 @@ export default function App() {
           });
           if (!valid) return;
 
-          const prevFp = netIdToFpRef.current.get(fromNetId);
-          const isNewForSession = prevFp !== parsed.fingerprint;
-          netIdToFpRef.current.set(fromNetId, parsed.fingerprint);
-
+          const roomTag = String(obj.roomCode || "MAIN").toUpperCase();
           setContacts((prev) => {
             const existing = prev[parsed.fingerprint];
+            const prevRooms = Array.isArray(existing?.rooms) ? existing.rooms : [];
+            const nextRooms = prevRooms.includes(roomTag) ? prevRooms : [...prevRooms, roomTag];
+            // For older mailbox cards, don't overwrite a newer profile update
+            const incomingTs = Number(obj.ts) || Date.now();
+            if (fromMailbox && existing?.lastSeen && existing.lastSeen > incomingTs) {
+              if (nextRooms.length === prevRooms.length) return prev;
+              return { ...prev, [parsed.fingerprint]: { ...existing, rooms: nextRooms } };
+            }
             return {
               ...prev,
               [parsed.fingerprint]: {
@@ -366,20 +402,11 @@ export default function App() {
                 avatarColor: obj.avatarColor || existing?.avatarColor || randomAvatarColor(),
                 publicKeyArmored: obj.publicKeyArmored,
                 trusted: existing?.trusted || false,
-                lastSeen: Date.now(),
+                rooms: nextRooms,
+                lastSeen: fromMailbox ? Math.max(existing?.lastSeen || 0, incomingTs) : Date.now(),
               },
             };
           });
-
-          setOnlineByFp((prev) => ({
-            ...prev,
-            [parsed.fingerprint]: {
-              netId: fromNetId,
-              bridged: !!bridged,
-              voiceChannelId: obj.voiceChannelId || null,
-              sharingScreen: !!obj.sharingScreen,
-            },
-          }));
 
           // Sync any peer-created channels in the same room
           if (Array.isArray(obj.channels) && obj.roomCode) {
@@ -405,6 +432,23 @@ export default function App() {
             );
           }
 
+          // Mailbox identity cards populate offline Contacts & PGP keys without marking the peer live-online
+          if (fromMailbox) return;
+
+          const prevFp = netIdToFpRef.current.get(fromNetId);
+          const isNewForSession = prevFp !== parsed.fingerprint;
+          netIdToFpRef.current.set(fromNetId, parsed.fingerprint);
+
+          setOnlineByFp((prev) => ({
+            ...prev,
+            [parsed.fingerprint]: {
+              netId: fromNetId,
+              bridged: !!bridged,
+              voiceChannelId: obj.voiceChannelId || null,
+              sharingScreen: !!obj.sharingScreen,
+            },
+          }));
+
           if (isNewForSession) {
             void announceIdentity(fromNetId);
             const curSrv = serversRef.current.find((s) => s.id === activeRef.current.activeServerId);
@@ -422,8 +466,9 @@ export default function App() {
         return;
       }
 
-      // 2. Typing indicator
+      // 2. Typing indicator (live only)
       if (obj.kind === "cc_typing") {
+        if (fromMailbox) return;
         const senderFp = netIdToFpRef.current.get(fromNetId);
         const peer = senderFp ? contactsRef.current[senderFp] : null;
         if (!peer) return;
@@ -446,7 +491,11 @@ export default function App() {
       if (obj.kind === "cc_chan_msg" || obj.kind === "cc_dm_msg") {
         if (!myIdObj || !obj.pgpArmor || !obj.msgId) return;
         if (seenMsgIdsRef.current.has(obj.msgId)) return;
-        if (obj.kind === "cc_dm_msg") {
+
+        const senderFp = String(obj.senderFp || netIdToFpRef.current.get(fromNetId) || "").toUpperCase();
+        const isSelfSent = senderFp === myIdObj.fingerprint;
+
+        if (obj.kind === "cc_dm_msg" && !isSelfSent) {
           if (obj.targetHint) {
             const expectedHint = await makeDmTargetHint(obj.msgId, myIdObj.fingerprint);
             if (obj.targetHint !== expectedHint) return;
@@ -454,26 +503,28 @@ export default function App() {
             return;
           }
         }
-        seenMsgIdsRef.current.add(obj.msgId);
-        if (seenMsgIdsRef.current.size > 500) {
-          seenMsgIdsRef.current.delete(seenMsgIdsRef.current.values().next().value);
-        }
 
-        const senderFp = String(obj.senderFp || netIdToFpRef.current.get(fromNetId) || "").toUpperCase();
-        const senderContact = contactsRef.current[senderFp];
+        const senderContact = isSelfSent ? null : contactsRef.current[senderFp];
+        const verifyPubKey = isSelfSent ? myIdObj.publicKeyArmored : senderContact?.publicKeyArmored || null;
 
         try {
           const { payload, verified } = await decryptAndVerifyPayload({
             armoredCiphertext: obj.pgpArmor,
             myPrivateKeyArmored: myIdObj.privateKeyArmored,
             passphrase: passphraseRef.current,
-            senderPublicKeyArmored: senderContact?.publicKeyArmored || null,
+            senderPublicKeyArmored: verifyPubKey,
           });
 
+          seenMsgIdsRef.current.add(obj.msgId);
+          if (seenMsgIdsRef.current.size > 1000) {
+            seenMsgIdsRef.current.delete(seenMsgIdsRef.current.values().next().value);
+          }
+
           if (payload.type === "reaction") {
+            const dmPeerFp = isSelfSent ? payload.peerFp || senderFp : senderFp;
             const targetKey =
               payload.scope === "dm"
-                ? `dm:${senderFp}`
+                ? `dm:${dmPeerFp}`
                 : `${payload.roomCode || "MAIN"}:${payload.channelId || "general"}`;
             setMessagesByKey((prev) => {
               const list = prev[targetKey] || [];
@@ -493,9 +544,12 @@ export default function App() {
             return;
           }
 
+          const dmThreadFp = isSelfSent ? String(payload.peerFp || "").toUpperCase() : senderFp;
+          if (obj.kind === "cc_dm_msg" && !dmThreadFp) return;
+
           const convKey =
             obj.kind === "cc_dm_msg"
-              ? `dm:${senderFp}`
+              ? `dm:${dmThreadFp}`
               : `${payload.roomCode || obj.roomCode || "MAIN"}:${payload.channelId || obj.channelId || "general"}`;
 
           appendMessage(convKey, {
@@ -504,18 +558,23 @@ export default function App() {
             gif: payload.gif || null,
             replyTo: payload.replyTo || null,
             timestamp: payload.timestamp || Date.now(),
-            authorName: senderContact?.username || payload.authorName || "Peer",
-            authorColor: senderContact?.avatarColor || payload.authorColor || "#5865f2",
+            authorName: isSelfSent
+              ? profileRef.current.username
+              : senderContact?.username || payload.authorName || "Peer",
+            authorColor: isSelfSent
+              ? profileRef.current.avatarColor
+              : senderContact?.avatarColor || payload.authorColor || "#5865f2",
             authorFp: senderFp,
-            authorPubKey: senderContact?.publicKeyArmored || null,
+            authorPubKey: verifyPubKey,
             verified,
             pgpArmor: obj.pgpArmor,
             recipientCount: obj.recipientCount || 2,
             reactions: {},
+            fromOfflineMailbox: !!fromMailbox,
           });
 
           // Clear typing indicator for sender
-          if (senderContact?.username) {
+          if (!fromMailbox && senderContact?.username) {
             setTypingByKey((prev) => {
               if (!prev[convKey]) return prev;
               const copy = { ...prev[convKey] };
@@ -524,28 +583,30 @@ export default function App() {
             });
           }
 
-          // Track unread counters if user is looking elsewhere
-          const cur = activeRef.current;
-          if (obj.kind === "cc_dm_msg") {
-            if (cur.mode !== "dm" || cur.activeDmFp !== senderFp) {
-              setUnreadDms((prev) => ({ ...prev, [senderFp]: (prev[senderFp] || 0) + 1 }));
-            }
-          } else {
-            const curSrv = serversRef.current.find((s) => s.id === cur.activeServerId);
-            const chanKey = `${curSrv?.id || "srv-main"}:${payload.channelId || obj.channelId || "general"}`;
-            if (cur.mode !== "server" || cur.activeChannelId !== (payload.channelId || obj.channelId)) {
-              setUnreadChannels((prev) => ({ ...prev, [chanKey]: (prev[chanKey] || 0) + 1 }));
+          // Track unread counters for messages from other users when looking elsewhere
+          if (!isSelfSent) {
+            const cur = activeRef.current;
+            if (obj.kind === "cc_dm_msg") {
+              if (cur.mode !== "dm" || cur.activeDmFp !== dmThreadFp) {
+                setUnreadDms((prev) => ({ ...prev, [dmThreadFp]: (prev[dmThreadFp] || 0) + 1 }));
+              }
+            } else {
+              const curSrv = serversRef.current.find((s) => s.id === cur.activeServerId);
+              const chanKey = `${curSrv?.id || "srv-main"}:${payload.channelId || obj.channelId || "general"}`;
+              if (cur.mode !== "server" || cur.activeChannelId !== (payload.channelId || obj.channelId)) {
+                setUnreadChannels((prev) => ({ ...prev, [chanKey]: (prev[chanKey] || 0) + 1 }));
+              }
             }
           }
-        } catch (err) {
-          console.warn("Could not decrypt incoming PGP payload:", err);
+        } catch (_) {
+          // Silently ignore room mailbox messages encrypted before we joined / for other peers
         }
       }
     },
     [announceIdentity, appendMessage]
   );
 
-  // Boot zero-server P2P WebRTC mesh netcode
+  // Boot zero-server P2P WebRTC / Privacy Relay netcode
   useEffect(() => {
     const net = createP2PNet({
       onStateChange: (snap) => setNetState(snap),
@@ -565,7 +626,7 @@ export default function App() {
         }
       },
       onMessage: (obj, fromId, bridged) => {
-        void handleIncomingP2P(obj, fromId, bridged);
+        void handleIncomingP2P(obj, fromId, bridged, false);
       },
     });
     netRef.current = net;
@@ -576,12 +637,43 @@ export default function App() {
     };
   }, [announceIdentity, handleIncomingP2P]);
 
-  // Announce identity as soon as keypair finishes generating
+  // Boot zero-server Nostr async encrypted mailbox (for offline DM & channel pickup)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if ((params.get("mp") || "").toLowerCase() === "tabs") {
+      setMailboxState((prev) => ({ ...prev, enabled: false }));
+      return;
+    }
+    const mb = createNostrMailbox({
+      onStateChange: (snap) => setMailboxState(snap),
+      onEnvelope: (pkt) => {
+        void handleIncomingP2P(pkt, 0, false, true);
+      },
+    });
+    mailboxRef.current = mb;
+    mb.start();
+    return () => {
+      mb.destroy();
+      mailboxRef.current = null;
+    };
+  }, [handleIncomingP2P]);
+
+  // Keep Nostr mailbox subscriptions synced with our PGP fingerprint + active room code
+  const activeRoomCode = activeServer?.roomCode || "MAIN";
+  useEffect(() => {
+    if (!identity?.fingerprint || !mailboxRef.current) return;
+    void mailboxRef.current.setSubscriptions({
+      myFingerprint: identity.fingerprint,
+      roomCode: activeRoomCode,
+    });
+  }, [identity?.fingerprint, activeRoomCode]);
+
+  // Announce identity as soon as keypair finishes generating or room switches
   useEffect(() => {
     if (identity && netRef.current) {
       void announceIdentity();
     }
-  }, [identity, announceIdentity]);
+  }, [identity, activeRoomCode, announceIdentity]);
 
   // Keep peers informed when local screen share starts/stops (including native browser "Stop sharing" bar)
   const isScreenSharing = !!netState.voice?.screenOn;
@@ -688,6 +780,7 @@ export default function App() {
         scope: mode === "dm" ? "dm" : "channel",
         roomCode,
         channelId,
+        peerFp: mode === "dm" ? activeDmPeer?.fingerprint || "" : "",
         msgId,
         text: finalText,
         gif: finalGif,
@@ -704,7 +797,21 @@ export default function App() {
           if (!activeDmPeer) return;
           recipientKeys = [activeDmPeer.publicKeyArmored];
         } else {
-          recipientKeys = onlinePeers.map((p) => p.publicKeyArmored).filter(Boolean);
+          // Encrypt to ALL currently online peers + recently seen offline members of this room (up to 40)
+          // so offline users can decrypt channel history from the Nostr room mailbox when they return.
+          const roomUpper = roomCode.toUpperCase();
+          const keySet = new Set();
+          for (const p of onlinePeers) {
+            if (p.publicKeyArmored) keySet.add(p.publicKeyArmored);
+          }
+          for (const c of offlineContacts) {
+            if (keySet.size >= 40) break;
+            const inRoom =
+              (Array.isArray(c.rooms) && c.rooms.includes(roomUpper)) ||
+              (!Array.isArray(c.rooms) && roomUpper === "MAIN");
+            if (inRoom && c.publicKeyArmored) keySet.add(c.publicKeyArmored);
+          }
+          recipientKeys = [...keySet];
         }
 
         const { armoredCiphertext, recipientCount } = await encryptAndSignPayload({
@@ -718,21 +825,46 @@ export default function App() {
         seenMsgIdsRef.current.add(msgId);
 
         if (mode === "dm") {
+          const targetHint = await makeDmTargetHint(msgId, activeDmPeer.fingerprint);
+          const dmPkt = {
+            kind: "cc_dm_msg",
+            msgId,
+            senderFp: identity.fingerprint,
+            targetHint,
+            recipientCount,
+            pgpArmor: armoredCiphertext,
+          };
+
           if (activeDmPeer.netId) {
-            const targetHint = await makeDmTargetHint(msgId, activeDmPeer.fingerprint);
-            netRef.current?.sendJsonToPeer(activeDmPeer.netId, {
-              kind: "cc_dm_msg",
-              msgId,
-              senderFp: identity.fingerprint,
-              targetHint,
-              recipientCount,
-              pgpArmor: armoredCiphertext,
+            netRef.current?.sendJsonToPeer(activeDmPeer.netId, dmPkt);
+          }
+
+          // Publish encrypted DM asynchronously to recipient's Nostr mailbox + our own mailbox (for reload sync)
+          if (mailboxRef.current) {
+            const pubRes = await mailboxRef.current.publishToMailbox({
+              scope: "dm",
+              id: activeDmPeer.fingerprint,
+              packet: dmPkt,
             });
-          } else {
-            showToast(`${activeDmPeer.username} is offline — encrypted locally; send when they connect.`);
+            void mailboxRef.current.publishToMailbox({
+              scope: "dm",
+              id: identity.fingerprint,
+              packet: dmPkt,
+            });
+            if (!activeDmPeer.netId) {
+              if (pubRes.ok) {
+                showToast(`Encrypted & delivered to ${activeDmPeer.username}'s offline mailbox (14-day retention)`);
+              } else if (pubRes.reason === "too_large") {
+                showToast(`${activeDmPeer.username} is offline — file exceeds 60 KB offline mailbox limit.`);
+              } else {
+                showToast(`${activeDmPeer.username} is offline — encrypted locally; mailbox reconnecting.`);
+              }
+            }
+          } else if (!activeDmPeer.netId) {
+            showToast(`${activeDmPeer.username} is offline — encrypted locally.`);
           }
         } else {
-          netRef.current?.broadcastJson({
+          const chanPkt = {
             kind: "cc_chan_msg",
             roomCode,
             channelId,
@@ -740,7 +872,17 @@ export default function App() {
             senderFp: identity.fingerprint,
             recipientCount,
             pgpArmor: armoredCiphertext,
-          });
+          };
+          netRef.current?.broadcastJson(chanPkt);
+
+          // Mirror encrypted channel message to the Nostr room mailbox for offline catch-up
+          if (mailboxRef.current) {
+            void mailboxRef.current.publishToMailbox({
+              scope: "room",
+              id: roomCode,
+              packet: chanPkt,
+            });
+          }
         }
 
         appendMessage(activeConvKey, {
@@ -763,7 +905,7 @@ export default function App() {
         showToast("Encryption error: " + (err.message || err));
       }
     },
-    [identity, passphrase, mode, activeServer, activeChannel, activeDmPeer, activeConvKey, onlinePeers, profile, appendMessage, showToast]
+    [identity, passphrase, mode, activeServer, activeChannel, activeDmPeer, activeConvKey, onlinePeers, offlineContacts, profile, appendMessage, showToast]
   );
 
   const handleUploadGifFile = useCallback(
@@ -1315,6 +1457,12 @@ export default function App() {
         open={networkOpen}
         onClose={() => setNetworkOpen(false)}
         netState={netState}
+        mailboxState={mailboxState}
+        onSyncMailbox={() => {
+          mailboxRef.current?.syncNow();
+          void announceIdentity(null, true);
+          showToast("Syncing encrypted offline mailboxes from Nostr relays...");
+        }}
         onJoinRelay={(room) => {
           returnToRelayOnLeaveRef.current = false;
           void netRef.current?.voice.leaveVoiceChannel();

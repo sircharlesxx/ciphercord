@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { Radio, Copy, RefreshCw, Waypoints, Smartphone, Globe, Layers, Link2, ShieldCheck, ShieldAlert } from "lucide-react";
+import { Radio, Copy, RefreshCw, Waypoints, Smartphone, Globe, Layers, Link2, ShieldCheck, ShieldAlert, Inbox } from "lucide-react";
 import ModalDialog from "./ModalDialog.jsx";
 
 export default function NetworkModal({
   open,
   onClose,
   netState,
+  mailboxState,
+  onSyncMailbox,
   onJoinRelay,
   onJoinMesh,
   onJoinTabs,
@@ -232,7 +234,7 @@ export default function NetworkModal({
 
       {metrics.relays && metrics.relays.length > 0 ? (
         <div className="cc-card">
-          <div className="cc-label" style={{ marginBottom: 6 }}>Relay Connection Status</div>
+          <div className="cc-label" style={{ marginBottom: 6 }}>Live Transport Relay Status</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             {metrics.relays.map((r) => (
               <div key={r.url} className="cc-row-between" style={{ fontSize: 12, fontFamily: "var(--font-mono)" }}>
@@ -246,6 +248,57 @@ export default function NetworkModal({
               </div>
             ))}
           </div>
+        </div>
+      ) : null}
+
+      {/* Zero-Server Async Offline Encrypted Mailbox (Nostr NIP-59 / kind 1059) */}
+      {mailboxState?.enabled ? (
+        <div className="cc-card">
+          <div className="cc-row-between" style={{ marginBottom: 6 }}>
+            <div className="cc-row" style={{ gap: 6 }}>
+              <Inbox size={15} style={{ color: mailboxState.relaysUp > 0 ? "var(--green-text)" : "var(--yellow)" }} />
+              <strong style={{ fontSize: 13 }}>Async Offline Encrypted Mailbox (Nostr)</strong>
+            </div>
+            <button
+              type="button"
+              className="cc-btn secondary"
+              style={{ padding: "4px 9px", fontSize: 11.5 }}
+              onClick={onSyncMailbox}
+            >
+              <RefreshCw size={12} />
+              Sync Now
+            </button>
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5, marginBottom: 8 }}>
+            Delivers OpenPGP-encrypted DMs &amp; room messages even when peers are offline (14-day NIP-40 TTL, fresh
+            ephemeral signing key per envelope, zero self-hosted servers).
+          </div>
+          <div className="cc-row" style={{ gap: 14, fontSize: 12, marginBottom: 8 }}>
+            <span>
+              Relays:{" "}
+              <strong style={{ color: mailboxState.relaysUp > 0 ? "var(--green-text)" : "var(--yellow)" }}>
+                {mailboxState.relaysUp} / {mailboxState.relaysTotal}
+              </strong>
+            </span>
+            <span>
+              Status: <strong>{mailboxState.synced ? "Synced" : "Syncing..."}</strong>
+            </span>
+            <span>
+              Fetched / Stored: <strong>{mailboxState.fetchedCount} / {mailboxState.publishedCount}</strong>
+            </span>
+          </div>
+          {Array.isArray(mailboxState.relays) && mailboxState.relays.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              {mailboxState.relays.map((r) => (
+                <div key={r.url} className="cc-row-between" style={{ fontSize: 11.5, fontFamily: "var(--font-mono)" }}>
+                  <span>[NOSTR] {r.url}</span>
+                  <span style={{ color: r.open ? "var(--green-text)" : "var(--text-faint)" }}>
+                    {r.open ? (r.eose ? "SYNCED" : "CONNECTED") : "CONNECTING"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

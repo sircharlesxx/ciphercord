@@ -12,6 +12,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@noble/curves": "^2.5.2",
     "@oddbird/popover-polyfill": "^0.7.3",
     "dompurify": "^3.5.2",
     "lucide-react": "^1.96.0",
